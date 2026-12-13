@@ -1,0 +1,9 @@
+[package]
+name = "rs-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS layout: Taffy integration, dirty tracking (spec §9)."
+
+[lints]
+workspace = true

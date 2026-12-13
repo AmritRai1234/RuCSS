@@ -1,0 +1,9 @@
+[package]
+name = "rs-dev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS dev tools: hot-reload file watcher (spec §11). Dev builds only."
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "rs-examples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS runnable milestone examples (spec §1: every milestone ends with one)."
+
+[lints]
+workspace = true
+
+[dependencies]
+rs.workspace = true
+
+[[example]]
+name = "rs-window"
+path = "rs_window.rs"
+
+[[example]]
+name = "rs-card"
+path = "rs_card.rs"

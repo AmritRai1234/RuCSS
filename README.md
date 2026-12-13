@@ -1,0 +1,83 @@
+# RuSS
+
+A CSS-first native UI framework in Rust — **no browser, no DOM, no
+JavaScript engine**. UI is written in Rust, styled with a CSS subset, laid
+out with [Taffy](https://github.com/DioxusLabs/taffy), and drawn directly
+on the GPU via [wgpu](https://wgpu.rs).
+
+State, view and style live together in one `component!` macro:
+
+```rust
+use rs::prelude::*;
+
+component! {
+    state count = 0;
+
+    view {
+        box.card {
+            text { count }
+            button.primary on_click(|| count += 1) { "Add" }
+        }
+    }
+
+    style {
+        .card { display: flex; gap: 12px; padding: 16px; }
+        .primary { background: #4f46e5; transition: background 150ms; }
+        .primary:hover { background: #6366f1; }
+        .primary:active { scale: 0.96; }
+    }
+}
+
+fn main() {
+    rs::run(Counter);
+}
+```
+
+> **Naming rule:** the project is **RuSS**; every file/crate/example is
+> named `rs*` (crates `rs`, `rs-macro`, `rs-reactive`, …; example
+> `rs-window`). The original placeholder name "Styleforge" from the build
+> specification is retired.
+
+## Status
+
+Built milestone-by-milestone from
+[`CSS-First Rust UI Framework Build Specification.md`](CSS-First%20Rust%20UI%20Framework%20Build%20Specification.md)
+(see its §12). **M0 (workspace + window) and M1 (SDF drawing primitives,
+instrumentation counters, HiDPI) are done**; the `component!` macro above
+is still a stub — real expansion lands at M8.
+
+| Crate | Role | Milestone |
+|---|---|---|
+| `rs` | Public crate, prelude + re-exports | M0 |
+| `rs-macro` | `component!` proc-macro | stub → M8/M9 |
+| `rs-reactive` | Signals, memos, effects | M5 |
+| `rs-style` | CSS parse, selector match, computed style | M2 |
+| `rs-layout` | Taffy integration, dirty tracking | M2 |
+| `rs-render` | Display list, wgpu renderer, text | M0 clear → M1+ |
+| `rs-platform` | winit window, input, event loop | M0 |
+| `rs-dev` | Hot-reload watcher (dev feature only) | M4/M9 |
+
+Design choices made along the way are recorded in
+[`docs/decisions.md`](docs/decisions.md); deferred features in
+[`docs/deferred.md`](docs/deferred.md).
+
+## Run the examples
+
+```sh
+cargo run --example rs-window   # M0: solid-color window (honest stub demo)
+cargo run --example rs-card     # M1: SDF rounded card + button, idle = 0% CPU
+cargo test                      # workspace unit tests
+cargo clippy --all-targets -- -D warnings && cargo fmt --check
+```
+
+## Design principles (spec §15)
+
+1. **CSS is the styling language**, parsed with a real parser.
+2. **Rust is the logic language** — CSS never gains loops or data access.
+3. **One macro, one file per component.**
+4. **Fine-grained reactivity**, not a virtual DOM: static parts are built
+   once; only dependent holes update.
+5. **Skip work by default**: no change ⇒ no restyle, layout, paint or frame.
+6. **Scoped styles**: class names never leak between components.
+7. **Keep the last good version on errors** with an overlay, never crash.
+8. **Taffy for layout, wgpu for rendering.**

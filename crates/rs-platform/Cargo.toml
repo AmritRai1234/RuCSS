@@ -1,0 +1,14 @@
+[package]
+name = "rs-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS platform layer: winit window, event loop, frame scheduling (spec §4, §10)."
+
+[lints]
+workspace = true
+
+[dependencies]
+rs-render.workspace = true
+winit.workspace = true
+wgpu.workspace = true

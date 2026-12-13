@@ -1,0 +1,59 @@
+# RuSS — CSS-first Rust UI framework.
+# Built from "CSS-First Rust UI Framework Build Specification.md".
+# Naming (user rule): project = RuSS, every file/crate/example is named rs*.
+#
+# Spec §1: "Keep dependencies to the ones listed unless you have a strong
+# reason. Explain any addition." Versions pinned below are the newest
+# releases already present in the local cargo registry cache, so the
+# workspace builds offline (`cargo build --offline`). winit/wgpu/syn/quote/
+# proc-macro2/pollster are all spec §5 recommendations; pollster is only a
+# small block_on helper for wgpu's async adapter/device requests.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/rs",
+    "crates/rs-macro",
+    "crates/rs-reactive",
+    "crates/rs-style",
+    "crates/rs-layout",
+    "crates/rs-render",
+    "crates/rs-platform",
+    "crates/rs-dev",
+    "examples",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "RuSS: a CSS-first native UI framework in Rust (no browser, no DOM)."
+
+[workspace.lints.rust]
+# Workspace default: safe Rust only (spec memory model). The single
+# recorded exception is rs-render's bytemuck Zeroable impl for Vertex
+# (all-f32 repr(C) struct; see crates/rs-render/src/display_list.rs),
+# allowed crate-locally there. Any new unsafe needs a decisions.md entry.
+unsafe_code = "warn"
+
+[workspace.dependencies]
+rs = { path = "crates/rs" }
+rs-macro = { path = "crates/rs-macro" }
+rs-reactive = { path = "crates/rs-reactive" }
+rs-style = { path = "crates/rs-style" }
+rs-layout = { path = "crates/rs-layout" }
+rs-render = { path = "crates/rs-render" }
+rs-platform = { path = "crates/rs-platform" }
+rs-dev = { path = "crates/rs-dev" }
+
+# Real versions confirmed in ~/.cargo/registry (see header note).
+winit = "0.30"
+wgpu = "27"
+pollster = "0.4"
+syn = { version = "2", features = ["full", "parsing"] }
+quote = "1"
+proc-macro2 = "1"
+thiserror = "2"
+
+[profile.release]
+debug = false

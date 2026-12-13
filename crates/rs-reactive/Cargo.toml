@@ -1,0 +1,9 @@
+[package]
+name = "rs-reactive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS reactive core: signals, memos, effects (spec §6)."
+
+[lints]
+workspace = true

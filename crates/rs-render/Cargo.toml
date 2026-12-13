@@ -1,0 +1,17 @@
+[package]
+name = "rs-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS renderer: display list, wgpu surface, clear pass (spec §9)."
+
+[lints]
+workspace = true
+
+[dependencies]
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+
+bytemuck = "1"
