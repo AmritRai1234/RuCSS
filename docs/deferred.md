@@ -106,19 +106,39 @@ here with the milestone that will revisit it.
   (shift-arrows + click-drag); no cross-element selection.
   `cursor: auto` resolves to the same default as `cursor: default`
   (no per-element-type auto mapping beyond fields→text).
-- **Incremental display list (found by M6 scaling follow-up):**
-  `PaintCache::paint` recomposes the entire display list per
-  frame — O(N) in tree size, one glyph-`Vec` clone per text run.
-  Measured (release, one text change): 0.52 ms @1k nodes,
-  17.6 ms @10k, 248 ms @100k, while layout visits stay at 2 and
-  fragment rebuilds at 1. Fix shape: cache composed `DrawCmd`
-  spans per subtree and recompose only dirty ranges (or share
-  glyph runs behind `Arc`). Revisit before M8's macro generates
-  large trees; UI-scale trees (≤1k) are unaffected.
-- **Caret/selection overlay drawn over glyphs:** pipeline appends
-  overlays after paint, so the selection rect (alpha 0.35) tints
-  text rather than sitting behind it. Reads fine; a z-ordered
-  overlay slot in the display list would put it behind glyphs.
-  (M6 fixed the earlier wart where prefix measurement used a
-  fresh cold `TextEngine` per call — it now uses the pipeline
+- **Incremental display list — RESOLVED at M6.1.**
+  Per-node paint chunks (`paint.rs`) are rebuilt only for dirty
+  nodes (arena-indexed splice store + indexed rects; no
+  whole-tree walk on the hot path) and glyph runs are shared
+  behind `Arc<[PlacedGlyph]>` instead of cloned per run.
+  Composite-only changes (opacity/transform/…) update a
+  per-node `CompositeUniform` and rebuild *zero* chunks
+  (opacity is folded per-primitive at splice time; group
+  opacity for overlapping subtrees still awaits M7's offscreen
+  layer decision). A frame composes exactly once — the step-4
+  double-compose wart is fixed and counter-asserted
+  (`composes`).
+  Structural cost per change is flat at every scale
+  (`visited == 2`, 1 reshape, 1 fragment, 1 compose at
+  1k/10k/100k). Wall-clock (release, one text change) went from
+  0.52 / 17.6 / 248 ms to **0.032 / 0.249 / 7.73 ms** — the flat
+  structural proof is in the debug suite
+  (`scaling_structural_flat_1k`); the timing bench is
+  `#[ignore]`d locally and runs in release in CI
+  (`scaling_wallclock_1k_10k_100k`, generous bounds
+  1.0/2.0/30.0 ms so CI catches a regression back to linear).
+  **Honest residual:** the whole-scene `Vec<DrawCmd>` frame
+  contract still constructs O(cmds) output per frame (~microseconds
+  at UI scale; this is the ~7.73 ms term at 100k). Streaming
+  per-node chunks/uniforms to the GPU instead of materialising
+  the whole scene is M7 renderer work — the composite-uniform
+  seam here is exactly what it consumes. The renderer also
+  still full-recompiles on any scene change (`redraw`).
+- **Selection drawn over the text:** pipeline appends caret/
+  selection overlays after paint, so the selection rect
+  (alpha 0.35) is drawn *over* the glyphs — tinting the letters
+  — rather than sitting behind them. Reads fine today; it will
+  matter once fields are styled. A z-ordered overlay slot in
+  the display list would put it behind glyphs. (M6 fixed the
+  earlier prefix-measurement wart — it now uses the pipeline
   engine.)

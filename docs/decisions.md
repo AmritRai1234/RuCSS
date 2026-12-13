@@ -776,3 +776,125 @@ recorded resolutions:
   work, recorded in `deferred.md`, to revisit before the macro
   generates large trees. The test asserts the structural numbers
   hard and bounds the timing against the documented linear term.
+
+## M6.1 — incremental display list (implemented)
+
+Reviewer pulled this forward from the M6 scaling follow-up (4):
+M7 animations change something every frame, so an O(N)-per-frame
+compose would tax every animated frame. Measured before M6.1
+(release, one text change): 0.52 ms @1k, 17.6 ms @10k,
+248 ms @100k — structural counters already flat (visited 2,
+1 reshape, 1 fragment), wall-clock linear.
+
+### Per-node chunks, composite uniforms, shared glyphs
+
+- **Chunk store.** `PaintCache` holds one `NodeChunk` per node
+  (rect template + text template at local origin + glyph `Arc` +
+  `CompositeUniform`). Rebuilds iterate the *dirty set only*;
+  the splice pass walks the cached order and reads chunks/rects
+  from arena-indexed stores (`by_index`, generation-checked),
+  so the hot loop does no hashing and no whole-tree scan beyond
+  emitting the output list. Fragment counters count only
+  visible chunks rebuilt, once per node.
+- **Composite-only = uniform only.** Opacity was previously
+  baked into chunk fill/border colours, so an opacity change
+  rebuilt the fragment. It now lives in `CompositeUniform{
+  alpha, transform}` and is folded per-primitive at splice time:
+  an opacity change rebuilds **zero** chunks (unit test
+  `opacity_change_rebuilds_no_chunk_only_uniform`). That is
+  per-primitive alpha, *not* CSS group opacity — where children
+  overlap the result differs from a browser. The group-opacity
+  question (offscreen layer in M7) is recorded in `deferred.md`;
+  M7's transform/alpha uniforms consume exactly this seam.
+- **Glyph sharing.** `DrawCmd::TextRun.glyphs` is now
+  `Arc<[PlacedGlyph]>` end-to-end (engine → paint → renderer →
+  overlay → headless tests). Recomposing a frame bumps refcounts
+  instead of cloning a `Vec` per text run; a `ptr_eq` unit test
+  proves the cache and a fresh `paint_all` share the same run.
+- **One compose per frame.** The step-4 wart (first compose
+  discarded when layout + hover both changed) is fixed: the
+  frame re-evaluates hover after layout *before* composing,
+  layout-affecting step-4 restyles defer to `pending_layout`,
+  and exactly one `paint()` runs. `PaintCache::composes`
+  counts calls and the acceptance suite asserts Δcomposes == 1
+  on the combined layout+hover frame.
+
+### The two linear terms found, and the layout fast path
+
+Profiling at 100k nodes (release) isolated two terms:
+
+1. **Taffy container redistribution (~52–65 ms).** `mark_dirty`
+   clears a container's cache, so its algorithm re-probes every
+   child — and leaf entries stored under `PerformLayout` inputs
+   miss under the `MinContent`/`MaxContent` measure-mode inputs
+   the container tries first. Only 3 measure calls for one dirty
+   leaf. Block containers pay it too (≈48 ms); it is not
+   flex-specific. Taffy 0.16.1 exposes no knob to avoid it (no
+   cache injection, no selective clean).
+2. **Paint hash probes (~75 ns each).** Eliminated by the
+   arena-indexed splice stores above.
+
+**Measure-stable swap fast path** (`tree.rs`, inside
+`LayoutTree::compute`): when the dirty set is *only* text leaves
+whose style is unchanged (`style_dirty` false), sizes are all
+`Auto`, no percent padding / auto margins / grow, and the
+ancestor chain is a single-column `Block`/flex-column chain
+that provably only grows/shifts vertically (or, for content-mode
+leaves, changes on one axis), the layout is updated by
+re-measuring just those leaves and shifting the chain's stored
+rects — two-phase (validate, then commit), falling back to the
+full Taffy pass on any failed check. The differential fuzz
+(`persistent_tree`, 300 random mutations vs the rebuild
+reference, tol 0.02) runs *with the swap live* and caught three
+real bugs before it went green: ancestor chain order
+(parent-first, not root-first), memo stored size must be the
+**content** size (Taffy adds padding/border on the slow path),
+and `Block` containers flow vertically despite the default
+`flex_direction: Row`. Known limitation: the swap cannot clear
+Taffy's own dirty marks (no public API), so the next *full* pass
+pays one redistribution — amortised once per style/structural
+change, and the pipeline's Clean gate never calls `compute` on
+Clean frames.
+
+### Numbers and residuals (honest)
+
+Release, one text change, structural counters flat at every
+scale (visited 2, 1 reshape, 1 fragment, 1 compose):
+**0.032 ms @1k, 0.249 ms @10k, 7.73 ms @100k** (was
+0.52/17.6/248). The debug suite now runs
+`scaling_structural_flat_1k` (48 s → 0.37 s for the acceptance
+suite); wall-clock lives in `#[ignore]`d
+`scaling_wallclock_1k_10k_100k` (bounds 1.0/2.0/30.0 ms,
+~3–4× measured) run in **release in CI** (M6.1 smaller item 3).
+
+Residual linear term, stated plainly: the frame API still
+materialises a whole-scene `Vec<DrawCmd>` per frame, so output
+construction is O(cmds) by construction (≈7 ms at 100k,
+sub-ms at UI scale). Streaming per-node chunks/uniforms to the
+GPU — and the renderer's still-full recompile on any scene
+change — is M7 renderer work; the uniform seam built here is
+what it consumes. Claim: *structural* work per change is flat;
+wall-clock is ~32× faster at 100k and trivial at spec scale.
+
+### Smaller items closed here
+
+1. Subtree skip locked in by test
+   (`pointer_events_and_disabled_skip_whole_subtrees`): a
+   `pointer-events:none` (or `disabled`) ancestor makes the
+   whole subtree inert, including a child that re-enables
+   `pointer-events:auto`. Deliberate simplification vs CSS;
+   changing it later is now a conscious edit.
+2. Selection z-order wart recorded in `deferred.md` verbatim:
+   "selection drawn over the text" (alpha 0.35 rect appended
+   after paint, tints glyphs).
+3. Scaling test split + CI release step (above).
+4. Cursor value testable headlessly: `cursor_for_hover` returns
+   the resolved `Cursor` (tests assert `Pointer`/`Text`/
+   `NotAllowed`/`Default`); `rs-platform` maps it to the winit
+   `CursorIcon` (unit-tested there). Only the OS cursor shape
+   itself needs the visual check.
+5. CI: repo was already pushed after M6 (merge `04e2913`,
+   tags m1–m6 up); this push triggers the next run including
+   the new release-scaling step. The builder cannot poll
+   GitHub Actions (no `gh`) — first-run results must be pasted
+   from the Actions tab.

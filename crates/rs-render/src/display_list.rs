@@ -11,6 +11,8 @@
 //! physical pixels, so a border radius means the same thing on a 1x and
 //! a 2x display (this is the classic M1 HiDPI bug, avoided by design).
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::text::PlacedGlyph;
@@ -54,7 +56,11 @@ pub enum DrawCmd {
     TextRun {
         x: f32,
         y: f32,
-        glyphs: Vec<PlacedGlyph>,
+        /// Shared shaped glyphs (M6.1: behind an `Arc` slice, so
+        /// recomposing a frame's display list clones a refcount,
+        /// not the glyph run — at 100k text nodes the old per-run
+        /// `Vec` clone was a measurable O(N) term by itself).
+        glyphs: Arc<[PlacedGlyph]>,
         color: [f32; 4],
     },
 }

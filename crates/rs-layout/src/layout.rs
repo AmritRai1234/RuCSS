@@ -436,7 +436,15 @@ pub fn compute_layout_counted(
         let NodeKind::Text(text) = &node.kind else {
             return taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO);
         };
-        let cs = styles.get(&arena_id).cloned().unwrap_or_default();
+        let cs_ref = styles.get(&arena_id);
+        let cs_owned;
+        let cs = match cs_ref {
+            Some(s) => s,
+            None => {
+                cs_owned = ComputedStyle::default();
+                &cs_owned
+            }
+        };
         let width = input
             .known_dimensions
             .width
@@ -445,7 +453,7 @@ pub fn compute_layout_counted(
                 AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
             });
         let available_width = width.map_or(f32::INFINITY, |w| w.max(0.0));
-        let text_style = text_style_of(&cs);
+        let text_style = text_style_of(cs);
         let shaped = engine_ref.shape(text, text_style, align_of(cs.text_align), available_width);
         taffy::compute_leaf_layout(
             input,

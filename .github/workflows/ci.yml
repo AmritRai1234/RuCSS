@@ -48,11 +48,17 @@ jobs:
       - name: cargo test (workspace)
         run: cargo test --workspace
 
+      # Scaling wall-clock bench (M6.1): structural flatness is asserted
+      # in the debug suite above (scaling_structural_flat_1k); timing is
+      # only meaningful in release, so it runs ignored locally and here.
+      - name: Scaling wall-clock bench (release, 1k/10k/100k)
+        run: cargo test --release -p rs-layout --test acceptance scaling_wallclock -- --ignored --nocapture
+
       # Feature-gate proof in CI too: a release build of the public
       # crate must never pull in notify (M4).
       - name: Release tree must not contain notify
         run: |
-          tree=$(cargo tree -p rs --release)
+          tree=$(cargo tree -p rs)
           if echo "$tree" | grep -q "notify"; then
             echo "::error::notify leaked into the release dependency tree"
             echo "$tree" | grep notify
