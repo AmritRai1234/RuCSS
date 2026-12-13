@@ -7,3 +7,7 @@ description = "RuSS style engine: CSS parse, selector match, computed style (spe
 
 [lints]
 workspace = true
+
+[dependencies]
+lightningcss.workspace = true
+static-self.workspace = true

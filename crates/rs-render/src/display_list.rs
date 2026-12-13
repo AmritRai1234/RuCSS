@@ -11,15 +11,12 @@
 //! physical pixels, so a border radius means the same thing on a 1x and
 //! a 2x display (this is the classic M1 HiDPI bug, avoided by design).
 
-use bytemuck::Pod;
+use bytemuck::{Pod, Zeroable};
 
-// SAFETY: Vertex is repr(C) with only f32/[f32; N] fields — every bit
-// pattern is valid and there is no padding (offsets are 0,8,16,24,28,
-// 32,48 with size 64; tail padding at 56..64 is all zeroable bytes).
-// Derive impls would need bytemuck's derive feature; a manual unsafe
-// impl is the honest, dependency-free equivalent.
-#[allow(unsafe_code)]
-unsafe impl bytemuck::Zeroable for Vertex {}
+// Zeroable/Pod via derive (not a manual unsafe impl): Vertex is repr(C)
+// with only f32/[f32; N] fields, no padding-sensitive layout (offsets
+// 0,8,16,24,28,32,48, size 64). This keeps the workspace at
+// unsafe_code = "forbid" — see docs/decisions.md.
 
 /// An axis-aligned rounded rectangle (logical pixels).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,7 +69,7 @@ impl DrawCmd {
 /// needs the rect's own coordinate frame, and big triangles with
 /// interpolation are exactly as cheap for 1-100k UI rects.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Vertex {
     /// Position in logical pixels.
     pub pos: [f32; 2],

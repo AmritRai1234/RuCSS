@@ -1,9 +1,19 @@
 //! RuSS style engine (spec §8).
 //!
-//! **Milestone note:** scaffolded at M0; the CSS parser, selector matcher
-//! and cascade are M2. Property categories fixed by the spec and used by
-//! dirty propagation (§6): layout-affecting vs paint-only vs
+//! M2: CSS parsing is lightningcss (`parse.rs`); computed values live
+//! in `computed.rs`; the selector matcher + cascade live in
+//! `rs-layout` next to the node tree they match against (see
+//! `rs-layout/src/selector_match.rs` for the dependency rationale).
+//! Property categories fixed by the spec and used by dirty
+//! propagation (§6): layout-affecting vs paint-only vs
 //! composite-only (transform/opacity never trigger layout).
+
+pub mod computed;
+pub mod parse;
+pub mod values;
+
+pub use computed::ComputedStyle;
+pub use parse::{CssWarning, StyleRuleOwned, parse_stylesheet};
 
 /// Which pipeline stages a style change must re-run (spec §6 table).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

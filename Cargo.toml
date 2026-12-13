@@ -30,11 +30,10 @@ license = "MIT"
 description = "RuSS: a CSS-first native UI framework in Rust (no browser, no DOM)."
 
 [workspace.lints.rust]
-# Workspace default: safe Rust only (spec memory model). The single
-# recorded exception is rs-render's bytemuck Zeroable impl for Vertex
-# (all-f32 repr(C) struct; see crates/rs-render/src/display_list.rs),
-# allowed crate-locally there. Any new unsafe needs a decisions.md entry.
-unsafe_code = "warn"
+# Safe Rust only, workspace-wide (spec memory model). bytemuck traits are
+# derived, never hand-implemented (M1 review, 2026-12-13). Any future
+# unsafe needs a recorded exception in docs/decisions.md first.
+unsafe_code = "forbid"
 
 [workspace.dependencies]
 rs = { path = "crates/rs" }
@@ -50,6 +49,21 @@ rs-dev = { path = "crates/rs-dev" }
 winit = "0.30"
 wgpu = "27"
 pollster = "0.4"
+# M2 additions (fetched current from crates.io per review instruction —
+# NOT left on whatever happened to be cached; see docs/decisions.md):
+# - taffy 0.16: layout engine (spec §5/§9). Features flexbox+block_layout+
+#   grid are on by default upstream; enabling grid explicitly.
+# - lightningcss 1.0.0-alpha: spec §5 CSS parser. Alpha pin is honest —
+#   this is the current release line; we use its parser + declaration
+#   model only, never its minifier/transforms.
+# - parcel_selectors 0.28: the selector engine lightningcss itself uses
+#   (Servo `selectors` lineage) — same types, so specificity/matching
+#   come from the parser's own crate rather than a parallel impl.
+#   `static-self`: lightningcss `into_owned` support (owned sheets).
+taffy = { version = "0.16", features = ["flexbox", "block_layout", "grid"] }
+lightningcss = { version = "1.0.0-alpha", features = ["into_owned"] }
+parcel_selectors = "0.28"
+static-self = "0.1"
 syn = { version = "2", features = ["full", "parsing"] }
 quote = "1"
 proc-macro2 = "1"

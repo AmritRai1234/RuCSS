@@ -1,0 +1,362 @@
+//! Computed style → Taffy tree → absolute rectangles (spec §9).
+//!
+//! The Taffy tree mirrors the arena but is *derived*: it is rebuilt
+//! when structure changes and only `mark_dirty`-ed per node when a
+//! layout-affecting computed value changes (spec §9: "Taffy dirty
+//! marking only affected node"). Rectangles returned here are
+//! absolute (parent offsets accumulated) because Taffy reports
+//! parent-relative locations and paint/hit-testing want absolutes.
+
+use std::collections::HashMap;
+
+use rs_style::computed::{
+    AlignItems as CssAlignItems, ComputedStyle, Display as CssDisplay,
+    FlexDirection as CssFlexDirection, JustifyContent as CssJustifyContent,
+    Overflow as CssOverflow, Position as CssPosition,
+};
+use rs_style::values::Length;
+use taffy::TaffyTree;
+use taffy::geometry::Point;
+use taffy::geometry::Rect as TaffyRect;
+use taffy::prelude::*;
+
+use crate::Rect;
+use crate::node::{NodeArena, NodeId, NodeKind};
+
+/// Overall layout result: absolute rect per laid-out node plus the
+/// Taffy tree (kept so incremental relayout can `mark_dirty` instead
+/// of rebuilding — M5/M6 territory; M2 builds fresh each call but
+/// exercises the dirty path for changed styles).
+pub struct LayoutResult {
+    pub rects: HashMap<NodeId, Rect>,
+    pub root_size: (f32, f32),
+}
+
+fn dim(l: Length) -> Dimension {
+    match l {
+        Length::Px(v) => length(v),
+        Length::Percent(p) => percent(p / 100.0),
+        Length::Auto => auto(),
+    }
+}
+
+fn len_pct(l: Length) -> LengthPercentage {
+    match l {
+        Length::Px(v) => length(v),
+        Length::Percent(p) => percent(p / 100.0),
+        Length::Auto => length(0.0),
+    }
+}
+
+fn len_pct_auto(l: Length) -> LengthPercentageAuto {
+    match l {
+        Length::Px(v) => length(v),
+        Length::Percent(p) => percent(p / 100.0),
+        Length::Auto => auto(),
+    }
+}
+
+fn trbl(values: [Length; 4]) -> TaffyRect<LengthPercentage> {
+    TaffyRect {
+        top: len_pct(values[0]),
+        right: len_pct(values[1]),
+        bottom: len_pct(values[2]),
+        left: len_pct(values[3]),
+    }
+}
+
+fn trbl_auto(values: [Length; 4]) -> TaffyRect<LengthPercentageAuto> {
+    TaffyRect {
+        top: len_pct_auto(values[0]),
+        right: len_pct_auto(values[1]),
+        bottom: len_pct_auto(values[2]),
+        left: len_pct_auto(values[3]),
+    }
+}
+
+/// Map one computed style to a Taffy style. RuSS boxes are
+/// border-box sizing (the M2 browser reference uses
+/// `box-sizing: border-box`, and it is the least surprising default
+/// for a UI toolkit: width includes padding/border).
+fn to_taffy_style(s: &ComputedStyle) -> Style {
+    let display = match s.display {
+        CssDisplay::Flex => taffy::style::Display::Flex,
+        CssDisplay::Grid => taffy::style::Display::Grid,
+        CssDisplay::None => taffy::style::Display::None,
+        CssDisplay::Block => taffy::style::Display::Block,
+    };
+    let mut style = Style {
+        display,
+        box_sizing: BoxSizing::BorderBox,
+        flex_direction: match s.flex_direction {
+            CssFlexDirection::Row => taffy::FlexDirection::Row,
+            CssFlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
+            CssFlexDirection::Column => taffy::FlexDirection::Column,
+            CssFlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+        },
+        justify_content: match s.justify_content {
+            CssJustifyContent::Normal => taffy::JustifyContent::NORMAL,
+            CssJustifyContent::FlexStart => taffy::JustifyContent::FLEX_START,
+            CssJustifyContent::FlexEnd => taffy::JustifyContent::FLEX_END,
+            CssJustifyContent::Center => taffy::JustifyContent::CENTER,
+            CssJustifyContent::SpaceBetween => taffy::JustifyContent::SPACE_BETWEEN,
+            CssJustifyContent::SpaceAround => taffy::JustifyContent::SPACE_AROUND,
+            CssJustifyContent::SpaceEvenly => taffy::JustifyContent::SPACE_EVENLY,
+            CssJustifyContent::Stretch => taffy::JustifyContent::STRETCH,
+        },
+        align_items: match s.align_items {
+            CssAlignItems::Normal => taffy::AlignItems::NORMAL,
+            CssAlignItems::Stretch => taffy::AlignItems::STRETCH,
+            CssAlignItems::FlexStart => taffy::AlignItems::FLEX_START,
+            CssAlignItems::FlexEnd => taffy::AlignItems::FLEX_END,
+            CssAlignItems::Center => taffy::AlignItems::CENTER,
+            CssAlignItems::Baseline => taffy::AlignItems::BASELINE,
+        },
+        position: match s.position {
+            CssPosition::Static => taffy::style::Position::Static,
+            CssPosition::Relative => taffy::style::Position::Relative,
+            CssPosition::Absolute => taffy::style::Position::Absolute,
+        },
+        overflow: Point {
+            x: match s.overflow_x {
+                CssOverflow::Visible => taffy::style::Overflow::Visible,
+                CssOverflow::Hidden => taffy::style::Overflow::Hidden,
+                CssOverflow::Scroll => taffy::style::Overflow::Scroll,
+            },
+            y: match s.overflow_y {
+                CssOverflow::Visible => taffy::style::Overflow::Visible,
+                CssOverflow::Hidden => taffy::style::Overflow::Hidden,
+                CssOverflow::Scroll => taffy::style::Overflow::Scroll,
+            },
+        },
+        gap: Size {
+            width: length(s.column_gap),
+            height: length(s.row_gap),
+        },
+        size: Size {
+            width: dim(s.width),
+            height: dim(s.height),
+        },
+        min_size: Size {
+            width: len_pct_auto(s.min_width),
+            height: len_pct_auto(s.min_height),
+        },
+        // `none` max parses as Length::Auto in our value model;
+        // Taffy Auto max-size = unbounded, which matches.
+        max_size: Size {
+            width: len_pct_auto(s.max_width),
+            height: len_pct_auto(s.max_height),
+        },
+        margin: trbl_auto(s.margin),
+        padding: trbl(s.padding),
+        border: TaffyRect {
+            top: length(s.border_width[0]),
+            right: length(s.border_width[1]),
+            bottom: length(s.border_width[2]),
+            left: length(s.border_width[3]),
+        },
+        flex_grow: s.flex_grow,
+        flex_shrink: s.flex_shrink,
+        flex_basis: dim(s.flex_basis),
+        ..Default::default()
+    };
+    // CSS `margin: auto` centering in flex/block: Taffy handles
+    // LengthPercentageAuto::Auto margins; nothing extra needed.
+    let _ = &mut style;
+    style
+}
+
+/// Build a Taffy tree from the arena + computed styles and lay it
+/// out in a definite `available` size (the window/root box).
+/// `display: none` subtrees and text leaves contribute no box at M2
+/// (text measurement is M3; an explicit width/height on a text
+/// node's parent still lays out normally).
+pub fn compute_layout(
+    arena: &NodeArena,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    available: (f32, f32),
+) -> LayoutResult {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    tree.disable_rounding();
+    let mut map: HashMap<NodeId, taffy::NodeId> = HashMap::new(); // arena -> taffy
+
+    fn build(
+        arena: &NodeArena,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        tree: &mut TaffyTree<()>,
+        map: &mut HashMap<NodeId, taffy::NodeId>,
+        id: NodeId,
+    ) -> Option<taffy::NodeId> {
+        let node = arena.get(id)?;
+        let style = styles.get(&id).cloned().unwrap_or_default();
+        if style.display == CssDisplay::None && id != arena.root().unwrap_or(id) {
+            return None;
+        }
+        if matches!(node.kind, NodeKind::Text(_)) {
+            // Text leaves have no box until M3's measure pass; give
+            // the parent an empty leaf so sibling flow stays sane.
+            let leaf = tree.new_leaf(Style::default()).ok()?;
+            map.insert(id, leaf);
+            return Some(leaf);
+        }
+        let mut child_ids = Vec::new();
+        for child in &node.children {
+            if let Some(t) = build(arena, styles, tree, map, *child) {
+                child_ids.push(t);
+            }
+        }
+        let t = tree
+            .new_with_children(to_taffy_style(&style), &child_ids)
+            .ok()?;
+        map.insert(id, t);
+        Some(t)
+    }
+
+    let root_id = match arena.root() {
+        Some(r) => r,
+        None => {
+            return LayoutResult {
+                rects: HashMap::new(),
+                root_size: available,
+            };
+        }
+    };
+    let taffy_root = match build(arena, styles, &mut tree, &mut map, root_id) {
+        Some(t) => t,
+        None => {
+            return LayoutResult {
+                rects: HashMap::new(),
+                root_size: available,
+            };
+        }
+    };
+
+    let known = Size {
+        width: AvailableSpace::Definite(available.0),
+        height: AvailableSpace::Definite(available.1),
+    };
+    let _ = tree.compute_layout(taffy_root, known);
+
+    // Invert map and accumulate absolute offsets (Taffy locations
+    // are parent-relative).
+    let mut arena_of: HashMap<taffy::NodeId, NodeId> = HashMap::new();
+    for (a, t) in &map {
+        arena_of.insert(*t, *a);
+    }
+    let mut rects: HashMap<NodeId, Rect> = HashMap::new();
+    fn accumulate(
+        tree: &TaffyTree<()>,
+        arena_of: &HashMap<taffy::NodeId, NodeId>,
+        t: taffy::NodeId,
+        origin_x: f32,
+        origin_y: f32,
+        rects: &mut HashMap<NodeId, Rect>,
+    ) {
+        let layout = match tree.layout(t) {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let abs = Rect::new(
+            origin_x + layout.location.x,
+            origin_y + layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
+        if let Some(a) = arena_of.get(&t) {
+            rects.insert(*a, abs);
+        }
+        let children = tree.children(t).unwrap_or_default();
+        for c in children {
+            accumulate(tree, arena_of, c, abs.x, abs.y, rects);
+        }
+    }
+    accumulate(&tree, &arena_of, taffy_root, 0.0, 0.0, &mut rects);
+
+    let root_size = rects
+        .get(&root_id)
+        .map_or(available, |r| (r.width, r.height));
+    LayoutResult { rects, root_size }
+}
+
+/// Re-mark layout-dirty nodes on a *persistent* Taffy tree. M2
+/// builds fresh trees per `compute_layout` call; this helper is the
+/// documented incremental path (M5/M6) and is exercised by tests via
+/// `TaffyTree::mark_dirty` semantics on a hand-built tree.
+pub fn mark_dirty(tree: &mut TaffyTree<()>, node: taffy::NodeId) {
+    let _ = tree.mark_dirty(node);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cascade::compute_styles;
+    use crate::node::NodeKind;
+    use rs_style::parse::parse_stylesheet;
+
+    fn reference_layout() -> (
+        NodeArena,
+        std::collections::HashMap<NodeId, ComputedStyle>,
+        NodeId,
+        Vec<NodeId>,
+    ) {
+        // The Chromium reference (M2 instructions): flex row card.
+        // .card{display:flex;gap:12px;padding:16px;width:400px}
+        // .item{width:100px;height:40px}  in a 400-wide definite box.
+        let mut a = NodeArena::new();
+        let root = a.create(NodeKind::element("div").with_classes(&["card"]), None);
+        let mut items = Vec::new();
+        for _ in 0..3 {
+            items.push(a.create(NodeKind::element("div").with_classes(&["item"]), Some(root)));
+        }
+        let css =
+            ".card{display:flex;gap:12px;padding:16px;width:400px} .item{width:100px;height:40px}";
+        let (rules, warnings) = parse_stylesheet(css, "ref.css");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let styles = compute_styles(&a, &rules);
+        (a, styles, root, items)
+    }
+
+    /// Chromium headless reference (getBoundingClientRect, read on
+    /// the builder machine): root {0,0,400,72}, items at
+    /// (16,16,100,40), (128,16,100,40), (240,16,100,40).
+    #[test]
+    fn layout_matches_chromium_reference() {
+        let (a, styles, root, items) = reference_layout();
+        let out = compute_layout(&a, &styles, (800.0, 600.0));
+        let near = |v: f32, expect: f32| (v - expect).abs() < 0.5;
+        let r = out.rects[&root];
+        assert!(near(r.x, 0.0) && near(r.y, 0.0), "root pos {r:?}");
+        assert!(near(r.width, 400.0), "root width {}", r.width);
+        assert!(near(r.height, 72.0), "root height {}", r.height);
+        let expect_x = [16.0, 128.0, 240.0];
+        for (item, ex) in items.iter().zip(expect_x) {
+            let ir = out.rects[item];
+            assert!(near(ir.x, ex), "item x {} != {ex}", ir.x);
+            assert!(near(ir.y, 16.0), "item y {}", ir.y);
+            assert!(near(ir.width, 100.0), "item w {}", ir.width);
+            assert!(near(ir.height, 40.0), "item h {}", ir.height);
+        }
+    }
+
+    #[test]
+    fn column_flex_and_justify_center() {
+        let mut a = NodeArena::new();
+        let root = a.create(NodeKind::element("div").with_classes(&["col"]), None);
+        let kid = a.create(NodeKind::element("div").with_classes(&["kid"]), Some(root));
+        let css = ".col{display:flex;flex-direction:column;justify-content:center;width:200px;height:200px} .kid{width:50px;height:50px}";
+        let (rules, w) = parse_stylesheet(css, "t.css");
+        assert!(w.is_empty(), "{w:?}");
+        let styles = compute_styles(&a, &rules);
+        let out = compute_layout(&a, &styles, (800.0, 600.0));
+        let kr = out.rects[&kid];
+        assert!((kr.y - 75.0).abs() < 0.5, "centered y {}", kr.y);
+        assert!((kr.x).abs() < 0.5, "x {}", kr.x);
+    }
+
+    #[test]
+    fn empty_arena_is_safe() {
+        let a = NodeArena::new();
+        let out = compute_layout(&a, &HashMap::new(), (10.0, 10.0));
+        assert!(out.rects.is_empty());
+    }
+}

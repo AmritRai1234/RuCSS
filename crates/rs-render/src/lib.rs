@@ -11,11 +11,6 @@
 //! keeps idle CPU at 0% and what the idle test below asserts via
 //! `instrumentation::frames_drawn()`.
 
-// Crate-local exception to the workspace's safe-Rust default: the one
-// manual `bytemuck::Zeroable` impl in display_list.rs (recorded in
-// docs/decisions.md). Everything else in RuSS stays unsafe-free.
-#![allow(unsafe_code)]
-
 pub mod display_list;
 pub mod instrumentation;
 pub mod pipeline;

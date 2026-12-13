@@ -54,14 +54,16 @@ reasoned choice, revisited only if arbitrary vector paths are needed.
 - Cost accepted: shadows/gradients need their own shader work (M2+)
   instead of coming free with a path rasterizer.
 
-## M1: one recorded unsafe exception
+## M1: one recorded unsafe exception — SUPERSEDED (reviewer decision, applied pre-M2)
 
-- Workspace default is now `unsafe_code = warn` (was `forbid`); the one
-  exception is `rs-render`'s manual `bytemuck::Zeroable` impl for its
-  all-`f32` `repr(C)` vertex struct, allowed crate-locally in
-  `rs-render` and justified at the impl site. Chosen over enabling
-  bytemuck's derive feature to keep the dependency surface smaller.
-  Any further unsafe requires a new entry here.
+-~~ Workspace default was briefly `unsafe_code = warn` for a manual
+  `bytemuck::Zeroable` impl in `rs-render`. ~~ **Superseded:** the
+  bytemuck *derive* (`features = ["derive"]`, `#[derive(Pod, Zeroable)]`)
+  does the same job with no hand-written unsafe, so the workspace is
+  back to `unsafe_code = "forbid"` everywhere and the manual impl +
+  crate-local allow are gone. Final state: no unsafe exceptions. Any
+  future unsafe requires a new entry here *and* a derivation attempt
+  first (reviewer's slippery-slope point).
 
 ## Spec §16 open questions — status
 
@@ -73,3 +75,53 @@ reasoned choice, revisited only if arbitrary vector paths are needed.
 4. **Global/shared state**: *open, decide at M5/M8.*
 5. **Keyed lists**: *open, decide at M8.*
 6. **Assets loading/hot reload**: *open, decide at M3/M4.*
+
+## M2: CSS parser, selector matcher, layout (2026-12-13)
+
+Versions fetched **current from crates.io** (reviewer instruction — not
+the local cache): `taffy 0.16.1`, `lightningcss 1.0.0-alpha.72`,
+`parcel_selectors 0.28.3`, `static-self 0.1.2`. `Cargo.lock` is now
+committed (`.gitignore` line removed): this workspace ships runnable
+examples, so reproducible builds beat library convention.
+
+- **No hand-rolled grammar.** lightningcss parses (with error recovery);
+  parcel_selectors — servo `selectors` lineage, and the crate
+  lightningcss itself parses selectors into — does specificity,
+  combinators and structural pseudo-classes. An earlier `selectors
+  0.43` + `cssparser` workspace entry was removed unused: using the
+  parser's own selector types avoids a parallel impl mismatch.
+- **lightningcss's `Selectors` type is private upstream**
+  (`mod private`). Workaround: `rs-layout::selector_match::ElemRef` is
+  generic over `Impl` with the associated-type equalities to
+  lightningcss's public types as bounds; inference unifies `Impl` with
+  the private type at the `matches_selector_list` call site.
+- **`OpaqueElement::new` needs no unsafe from us**: its signature is
+  safe upstream (the transmute is inside parcel_selectors) and tokens
+  are only equality-compared in a match pass. So M2 needed **no**
+  unsafe exception — `forbid` holds. (An earlier module doc claiming
+  the constructor was unsafe was wrong and corrected.)
+- **Dependency placement**: `rs-style` = parse + `ComputedStyle` +
+  `var()` resolution + warnings. `rs-layout` = node arena, the
+  `Element` adapter, cascade *ordering*, Taffy mapping, paint snapshot
+  (it needs the arena and `rs-render`'s `DrawCmd`). Putting the
+  `Element` impl in `rs-style` would cycle.
+- **Cascade**: key `(important, specificity, rule order, decl index)`
+  ascending. Custom properties apply first onto the inherited map,
+  then regular declarations resolve `var()` against that snapshot;
+  unresolved `var()` = unset (inherited/initial stands), self-reference
+  terminates via depth cap 16. Specificity = max over the selector
+  list (approximation vs matching-selector specificity — parcel's bool
+  matcher doesn't report the winner; see deferred.md).
+  `!important` is honored by the cascade even though v1 authoring
+  avoids it (spec §8): the parser records the flag, so honoring it is
+  the cheap correct behavior.
+- **`box-sizing: border-box` everywhere** in the Taffy mapping
+  (matches the Chromium reference and the least-surprising UI default).
+- **Numeric layout verification**: an HTML reference page was measured
+  in headless Chromium via `getBoundingClientRect()` (root 400x72;
+  items at x=16/128/240, y=16, 100x40); the Rust test asserts the same
+  rectangles within 0.5px (Taffy rounding disabled). Screenshots stay
+  blocked on this machine (compositor lacks capture protocol).
+- `lightningcss` is an alpha (`1.0.0-alpha` pin) — accepted; our usage
+  is parse + owned rules + serialization, all stable surface. Revisit
+  pin at M10.

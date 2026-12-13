@@ -14,4 +14,4 @@ winit.workspace = true
 pollster.workspace = true
 thiserror.workspace = true
 
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }

@@ -18,3 +18,7 @@ path = "rs_window.rs"
 [[example]]
 name = "rs-card"
 path = "rs_card.rs"
+
+[[example]]
+name = "rs-layout"
+path = "rs_layout.rs"

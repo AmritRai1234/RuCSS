@@ -21,6 +21,27 @@ here with the milestone that will revisit it.
 
 - `component!` real expansion — stub at M0, real at M8 (§7/§12 M8).
 - Reactive primitives behaviour — placeholders at M0, real at M5 (§6).
-- CSS parser/matcher — M2 (§8). Text shaping — M3 (§9).
+- Text shaping — M3 (§9). (CSS parser/matcher landed at M2.)
 - CSS file hot reload — M4 (§11). Macro hot reload — M9 (§11).
 - UI kit + demo app — M10 (§12).
+
+## M2 approximations (recorded, not silent)
+
+- Selector-list specificity uses the **max over the list**, not the
+  matching selector's specificity (parcel_selectors'
+  `matches_selector_list` returns only a bool). Differs only for
+  grouped selectors like `.a, #b { }` matched via `.a`. Revisit when
+  M6 needs precise `:hover` restyle; fix is tracking the winning
+  selector during matching.
+- `@media`/`@supports`/`@layer` rule bodies are skipped at M2
+  (parser accepts and ignores them); nested style rules flatten one
+  level only.
+- Per-corner `border-radius` parses but paint uses corner `[0]` only;
+  `DrawCmd::RoundedRect` grows per-corner radii when the shader does.
+- Taffy tree is rebuilt per `compute_layout` call at M2; the
+  persistent tree + `mark_dirty` incremental path lands with M5/M6
+  dirty propagation.
+- `transition`, `transform`/`scale`, `box-shadow` are carried raw in
+  `ComputedStyle` and not yet painted/animated (M7). Grid *placement*
+  properties map to Taffy defaults; explicit grid tracks arrive with
+  the layout pass that needs them.

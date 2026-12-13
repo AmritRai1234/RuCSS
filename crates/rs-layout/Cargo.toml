@@ -7,3 +7,11 @@ description = "RuSS layout: Taffy integration, dirty tracking (spec §9)."
 
 [lints]
 workspace = true
+
+
+[dependencies]
+taffy.workspace = true
+rs-style = { path = "../rs-style" }
+lightningcss.workspace = true
+parcel_selectors.workspace = true
+rs-render = { path = "../rs-render" }

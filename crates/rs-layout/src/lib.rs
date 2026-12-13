@@ -1,9 +1,26 @@
 //! RuSS layout layer (spec §9).
 //!
-//! **Milestone note:** scaffolded at M0; the Taffy tree mirroring the node
-//! tree, dirty marking and text measure functions are M2/M3. Rule from the
-//! spec: never rebuild the Taffy tree for a value change — mark only the
-//! affected node layout-dirty.
+//! M2: node arena (`node.rs`, macro-designed: stable ids, per-node
+//! dirty flags, static-template/dynamic split), selector matching +
+//! cascade (`selector_match.rs`, `cascade.rs`), Taffy layout
+//! (`layout.rs`), and a display-list paint snapshot (`paint.rs`).
+//! Rule from the spec: never rebuild the Taffy tree for a value
+//! change — mark only the affected node layout-dirty (M5/M6 wire the
+//! persistent-tree path; `layout::mark_dirty` is that hook).
+
+pub mod cascade;
+pub mod layout;
+pub mod node;
+pub mod paint;
+pub mod selector_match;
+
+pub use cascade::compute_styles;
+pub use layout::{LayoutResult, compute_layout};
+pub use node::{Node, NodeArena, NodeId, NodeKind};
+pub use paint::paint_snapshot;
+
+/// Borrowed node reference (arena + id) used by selector matching.
+pub type NodeRef<'a> = (&'a NodeArena, NodeId);
 
 /// A rectangle in physical pixels, as produced by layout and consumed by
 /// hit-testing (spec §10) and paint (§9).
