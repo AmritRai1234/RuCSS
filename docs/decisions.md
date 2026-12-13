@@ -1636,3 +1636,36 @@ difference (mandatory name) noted where the example is quoted.
 
 **Owner confirmations needed:** D1 first-token form; D8 preferred
 fix (memo-backed props). On confirmation, M8.0 starts immediately.
+
+### Owner confirmations + reviewer prop/span details (2026-12-13)
+
+- **D1 confirmed:** first-token name form accepted (reads fine at
+  file top; rustfmt not formatting inside braces accepted as a DSL
+  cost).
+- **D8 confirmed** with three details to settle in M8.2 before
+  coding props:
+  1. **Equality bound:** prop kinds are decided by shape —
+     `callback` props (declared `callback name: <Fn type>` or
+     inferred from a non-`Copy` closure expression) are stored
+     as-is (`Rc<dyn Fn…>`), never memoized. Data props are
+     memo-backed and require `T: PartialEq + Clone`; a non-`PartialEq`
+     data type fails at the `Memo::new_with` bound — trybuild case
+     pins a macro-written hint message pointing at the prop
+     declaration ("prop `x` is not `PartialEq` — declare it
+     `callback x` if it is a function, or wrap it").
+  2. **Cost:** a literal prop and a bare `Signal`/`Memo` handle
+     expression pass straight through (no memo created). Test
+     asserts `memo_runs` delta 0 and no effect subscription for a
+     literal prop.
+  3. **Counter parity case:** parent Signal → child text prop:
+     one parent write = 1 signal write, 1 memo evaluation, 1 child
+     reshape, 1 frame, nothing else (exact counters).
+- **Span guard:** if a block's start line comes back 0 (future
+  rustc change), the macro falls back to the token string and emits
+  a dev warning (`compile_warning!`-style `eprintln!` is not
+  visible to users — use a `const _: () = { … }`? No: proc-macro
+  compile warnings need nightly `proc_macro::Diagnostic`. v1 guard:
+  fall back + record `line_mapped: false` in dev metadata; a
+  **CI/trybuild test on stable asserts the guard did not fire**
+  (the expansion embeds a `const` bool the test reads — simple
+  and loud). Documented in M8.2.
