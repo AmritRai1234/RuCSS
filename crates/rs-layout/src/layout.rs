@@ -20,8 +20,14 @@ use taffy::geometry::Point;
 use taffy::geometry::Rect as TaffyRect;
 use taffy::prelude::*;
 
+use rs_render::text::{TextAlign as RenderTextAlign, TextEngine, TextStyle};
+
 use crate::Rect;
 use crate::node::{NodeArena, NodeId, NodeKind};
+
+// Re-exported so callers (examples/tests) that already depend on
+// rs-layout do not need a direct rs-render dep just to build a scene.
+pub use rs_render::text::TextEngine as LayoutTextEngine;
 
 /// Overall layout result: absolute rect per laid-out node plus the
 /// Taffy tree (kept so incremental relayout can `mark_dirty` instead
@@ -202,6 +208,29 @@ fn to_taffy_style(s: &ComputedStyle) -> Style {
     style
 }
 
+/// Computed (CSS) font properties → render `TextStyle`. `line_height`
+/// in computed style is a MULTIPLIER (see rs-style); the renderer's
+/// `TextStyle::line_height` is absolute px, so multiply here.
+pub fn text_style_of(cs: &ComputedStyle) -> TextStyle {
+    TextStyle {
+        font_size: cs.font_size,
+        font_weight: cs.font_weight,
+        line_height: cs.font_size * cs.line_height,
+        letter_spacing: cs.letter_spacing,
+    }
+}
+
+/// rs-style text-align → renderer text-align. J (`justify`) maps to
+/// Start for now (cosmic Align::Justified is a later refinement).
+pub fn align_of(a: rs_style::computed::TextAlign) -> RenderTextAlign {
+    use rs_style::computed::TextAlign as Css;
+    match a {
+        Css::Start | Css::Left => RenderTextAlign::Start,
+        Css::Center => RenderTextAlign::Center,
+        Css::End | Css::Right => RenderTextAlign::End,
+    }
+}
+
 fn taffy_track(t: &GridTrack) -> taffy::TrackSizingFunction {
     use taffy::prelude::{
         FromFr, FromLength, FromPercent, TaffyAuto, TaffyMaxContent, TaffyMinContent,
@@ -248,16 +277,19 @@ fn max_track(t: &GridTrack) -> taffy::MaxTrackSizingFunction {
 
 /// Build a Taffy tree from the arena + computed styles and lay it
 /// out in a definite `available` size (the window/root box).
-/// `display: none` subtrees and text leaves contribute no box at M2
-/// (text measurement is M3; an explicit width/height on a text
-/// node's parent still lays out normally).
+/// `display: none` subtrees contribute no box. Text leaves are
+/// measured by `engine` (see module docs); element leaves with no
+/// children measure as zero content, as before.
 pub fn compute_layout(
     arena: &NodeArena,
     styles: &HashMap<NodeId, ComputedStyle>,
+    engine: &mut TextEngine,
     available: (f32, f32),
 ) -> LayoutResult {
     rs_render::instrumentation::inc_layout_pass();
-    let mut tree: TaffyTree<()> = TaffyTree::new();
+    // NodeContext = arena NodeId for text leaves, so the measure
+    // closure can find the node's text + computed style.
+    let mut tree: TaffyTree<NodeId> = TaffyTree::new();
     // Rounding is OFF here: layout works in logical px and Taffy
     // rounds in its own units, which would snap to logical pixels —
     // wrong on a 2x display. Production rounding happens at paint /
@@ -270,7 +302,7 @@ pub fn compute_layout(
     fn build(
         arena: &NodeArena,
         styles: &HashMap<NodeId, ComputedStyle>,
-        tree: &mut TaffyTree<()>,
+        tree: &mut TaffyTree<NodeId>,
         map: &mut HashMap<NodeId, taffy::NodeId>,
         id: NodeId,
     ) -> Option<taffy::NodeId> {
@@ -280,9 +312,12 @@ pub fn compute_layout(
             return None;
         }
         if matches!(node.kind, NodeKind::Text(_)) {
-            // Text leaves have no box until M3's measure pass; give
-            // the parent an empty leaf so sibling flow stays sane.
-            let leaf = tree.new_leaf(Style::default()).ok()?;
+            // Text leaf: carries its own computed style (width /
+            // height / margins / padding on the text node itself are
+            // meaningful) + arena id as context for the measure fn.
+            let leaf = tree
+                .new_leaf_with_context(to_taffy_style(&style), id)
+                .ok()?;
             map.insert(id, leaf);
             return Some(leaf);
         }
@@ -351,7 +386,50 @@ pub fn compute_layout(
         width: AvailableSpace::Definite(available.0),
         height: AvailableSpace::Definite(available.1),
     };
-    let _ = tree.compute_layout(taffy_root, known);
+    // Measure closure: Taffy calls this for leaf nodes with a node
+    // context (our text leaves). Text is shaped at the content-box
+    // width Taffy gives us (available minus padding/border, or a
+    // known width); `compute_leaf_layout` then adds padding/border
+    // back and clamps — so the closure returns CONTENT size only.
+    // (M5 replaces this rebuild-per-call tree with a persistent one
+    // + mark_dirty — deadline from the m2.1 review.)
+    let engine_ref = engine;
+    let _ = tree.compute_layout_with_measure(taffy_root, known, move |input, _tid, ctx, style| {
+        let arena_id = ctx.copied();
+        let Some(arena_id) = arena_id else {
+            // Element leaf (no context): zero content, style still
+            // applies (padding/border/explicit size) via the leaf fn.
+            return taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO);
+        };
+        let Some(node) = arena.get(arena_id) else {
+            return taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO);
+        };
+        let NodeKind::Text(text) = &node.kind else {
+            return taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO);
+        };
+        let cs = styles.get(&arena_id).cloned().unwrap_or_default();
+        let width = input
+            .known_dimensions
+            .width
+            .or(match input.available_space.width {
+                AvailableSpace::Definite(w) => Some(w),
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
+            });
+        let available_width = width.map_or(f32::INFINITY, |w| w.max(0.0));
+        let text_style = text_style_of(&cs);
+        let shaped = engine_ref.shape(text, text_style, align_of(cs.text_align), available_width);
+        taffy::compute_leaf_layout(
+            input,
+            style,
+            |_, _| 0.0,
+            |known, _avail| {
+                known.unwrap_or(Size {
+                    width: shaped.width,
+                    height: shaped.height,
+                })
+            },
+        )
+    });
 
     // Invert map and accumulate absolute offsets (Taffy locations
     // are parent-relative).
@@ -361,7 +439,7 @@ pub fn compute_layout(
     }
     let mut rects: HashMap<NodeId, Rect> = HashMap::new();
     fn accumulate(
-        tree: &TaffyTree<()>,
+        tree: &TaffyTree<NodeId>,
         arena_of: &HashMap<taffy::NodeId, NodeId>,
         t: taffy::NodeId,
         origin_x: f32,
@@ -398,7 +476,7 @@ pub fn compute_layout(
 /// builds fresh trees per `compute_layout` call; this helper is the
 /// documented incremental path (M5/M6) and is exercised by tests via
 /// `TaffyTree::mark_dirty` semantics on a hand-built tree.
-pub fn mark_dirty(tree: &mut TaffyTree<()>, node: taffy::NodeId) {
+pub fn mark_dirty(tree: &mut TaffyTree<NodeId>, node: taffy::NodeId) {
     let _ = tree.mark_dirty(node);
 }
 
@@ -438,7 +516,7 @@ mod tests {
     #[test]
     fn layout_matches_chromium_reference() {
         let (a, styles, root, items) = reference_layout();
-        let out = compute_layout(&a, &styles, (800.0, 600.0));
+        let out = compute_layout(&a, &styles, &mut TextEngine::new(), (800.0, 600.0));
         let near = |v: f32, expect: f32| (v - expect).abs() < 0.5;
         let r = out.rects[&root];
         assert!(near(r.x, 0.0) && near(r.y, 0.0), "root pos {r:?}");
@@ -463,7 +541,7 @@ mod tests {
         let (rules, w) = parse_stylesheet(css, "t.css");
         assert!(w.is_empty(), "{w:?}");
         let styles = compute_styles(&a, &rules);
-        let out = compute_layout(&a, &styles, (800.0, 600.0));
+        let out = compute_layout(&a, &styles, &mut TextEngine::new(), (800.0, 600.0));
         let kr = out.rects[&kid];
         assert!((kr.y - 75.0).abs() < 0.5, "centered y {}", kr.y);
         assert!((kr.x).abs() < 0.5, "x {}", kr.x);
@@ -472,7 +550,7 @@ mod tests {
     #[test]
     fn empty_arena_is_safe() {
         let a = NodeArena::new();
-        let out = compute_layout(&a, &HashMap::new(), (10.0, 10.0));
+        let out = compute_layout(&a, &HashMap::new(), &mut TextEngine::new(), (10.0, 10.0));
         assert!(out.rects.is_empty());
     }
 }

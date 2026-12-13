@@ -5,9 +5,12 @@
 //! at M8) but uses the exact node/style/layout/paint types the macro
 //! will emit — that is the point of the M2 node-tree design.
 //!
-//! Honest stub note: text nodes paint nothing yet (text is M3); the
-//! "Counter" component exists only because `component!` is a stub
-//! until M8 — this window shows CSS+layout output, not a component.
+//! Honest stub note: the "Counter" component exists only because
+//! `component!` is a stub until M8 — this window shows
+//! CSS+layout+paint output, not a component. Text nodes render since
+//! M3 in the `rs-text` example; this example stays rects-only by
+//! design (the M2 regression check; hover has no effect until M6
+//! wires pointer state).
 
 use std::sync::Arc;
 
@@ -33,7 +36,11 @@ const CSS: &str = r#"
 .item:hover { background: #818cf8; }
 "#;
 
-fn scene(w: f32, h: f32) -> Vec<rs::render::display_list::DrawCmd> {
+fn scene(
+    w: f32,
+    h: f32,
+    engine: &mut rs::render::text::TextEngine,
+) -> Vec<rs::render::display_list::DrawCmd> {
     let mut arena = NodeArena::new();
     let root = arena.create(NodeKind::element("div").with_classes(&["card"]), None);
     for _ in 0..3 {
@@ -47,16 +54,20 @@ fn scene(w: f32, h: f32) -> Vec<rs::render::display_list::DrawCmd> {
     // Lay out at the card's natural size, then translate every rect so
     // the card is centred in the window. (A real centering wrapper is
     // M6+ territory; the layout test asserts untranslated geometry.)
-    let laid = compute_layout(&arena, &styles, (w, h));
+    let laid = compute_layout(&arena, &styles, engine, (w, h));
     let (ox, oy) = (
         ((w - laid.root_size.0) / 2.0).max(0.0),
         ((h - laid.root_size.1) / 2.0).max(0.0),
     );
-    let mut cmds = paint_snapshot(&arena, &styles, &laid.rects);
+    let mut cmds = paint_snapshot(&arena, &styles, &laid.rects, engine);
     for cmd in &mut cmds {
-        let rs::render::display_list::DrawCmd::RoundedRect { x, y, .. } = cmd;
-        *x += ox;
-        *y += oy;
+        match cmd {
+            rs::render::display_list::DrawCmd::RoundedRect { x, y, .. }
+            | rs::render::display_list::DrawCmd::TextRun { x, y, .. } => {
+                *x += ox;
+                *y += oy;
+            }
+        }
     }
     cmds
 }

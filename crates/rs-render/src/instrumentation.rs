@@ -23,6 +23,21 @@ static DISPLAY_LIST_REBUILDS: AtomicU64 = AtomicU64::new(0);
 /// visible until the persistent tree lands (deadline: M5).
 static LAYOUT_PASSES: AtomicU64 = AtomicU64::new(0);
 
+/// Text shaping runs (M3): one per `TextEngine::shape` cache miss —
+/// i.e. per (text, font, width) combination actually shaped. Cache
+/// hits do not increment it, so tests can assert an unchanged text
+/// node is not reshaped (review instruction for M3).
+static SHAPING_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of text shaping runs since startup.
+pub fn shaping_runs() -> u64 {
+    SHAPING_RUNS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn inc_shaping() {
+    SHAPING_RUNS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Number of frames drawn since startup.
 pub fn frames_drawn() -> u64 {
     FRAMES_DRAWN.load(Ordering::Relaxed)

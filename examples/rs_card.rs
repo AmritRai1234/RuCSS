@@ -43,7 +43,7 @@ fn srgb(hex: (u8, u8, u8)) -> [f32; 4] {
     [lin(hex.0), lin(hex.1), lin(hex.2), 1.0]
 }
 
-fn card_scene(w: f32, h: f32) -> Vec<DrawCmd> {
+fn card_scene(w: f32, h: f32, _engine: &mut rs::render::text::TextEngine) -> Vec<DrawCmd> {
     // Card: 320x180 logical px, centered, 16px radius, 2px border.
     let cw = 320.0f32;
     let ch = 180.0f32;

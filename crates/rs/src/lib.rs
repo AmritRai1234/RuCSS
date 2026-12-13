@@ -40,10 +40,7 @@ pub mod component {
 /// Run with an explicit scene builder (M1 seam; the node tree replaces
 /// this at M2). `scene_fn` gets the window's logical size and returns
 /// the display list to paint; the renderer draws only when it changes.
-pub fn run_with_scene<C: component::Component>(
-    component: C,
-    scene_fn: std::sync::Arc<dyn Fn(f32, f32) -> Vec<rs_render::DrawCmd> + Send + Sync>,
-) {
+pub fn run_with_scene<C: component::Component>(component: C, scene_fn: rs_platform::SceneFn) {
     struct Named<C>(C);
     impl<C: component::Component> rs_platform::ComponentName for Named<C> {
         const NAME: &'static str = C::NAME;

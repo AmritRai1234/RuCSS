@@ -10,6 +10,13 @@
 //! The scene source is a closure slot (`scene_fn`) so examples and tests
 //! can supply scenes without this crate depending on the public `rs`
 //! crate. At M2 the real node tree/style/layout replaces the closure.
+//!
+//! M3: the closure now receives `&mut rs_render::text::TextEngine` — the
+//! renderer's own engine — so layout measurement, paint shaping and
+//! glyph rasterization share ONE shaping cache across frames. Scene
+//! closures stay `Fn` (not `FnMut`): the engine travels as a parameter,
+//! not captured state, and the renderer's dirty check still decides
+//! whether a frame is drawn at all.
 
 use std::sync::Arc;
 
@@ -32,7 +39,13 @@ const CLEAR: wgpu::Color = wgpu::Color {
 /// Builds the current scene in logical pixels. Called on every
 /// `RedrawRequested`; the renderer itself decides whether anything
 /// actually needs drawing (dirty check), so calling often is cheap.
-pub type SceneFn = Arc<dyn Fn(f32, f32) -> Vec<DrawCmd> + Send + Sync>;
+///
+/// The `&mut TextEngine` is the renderer's engine (M3): layout/paint
+/// must shape text through it so the shaping cache — and the
+/// `shaping_runs` counter behind the narrow-invalidation test —
+/// stays coherent across frames.
+pub type SceneFn =
+    Arc<dyn Fn(f32, f32, &mut rs_render::text::TextEngine) -> Vec<DrawCmd> + Send + Sync>;
 
 struct App {
     title: String,
@@ -61,10 +74,11 @@ impl App {
         let size = window.inner_size();
         let logical_w = size.width as f32 / self.scale_factor as f32;
         let logical_h = size.height as f32 / self.scale_factor as f32;
-        let scene = (self.scene_fn)(logical_w, logical_h);
-        if let Some(renderer) = &mut self.renderer {
-            renderer.redraw(&scene, self.scale_factor as f32, CLEAR);
-        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let scene = (self.scene_fn)(logical_w, logical_h, renderer.text_engine());
+        renderer.redraw(&scene, self.scale_factor as f32, CLEAR);
     }
 }
 
@@ -170,5 +184,5 @@ pub fn run_with_scene<C: ComponentName>(component: C, scene_fn: SceneFn) {
 /// Enter the RuSS event loop for `component` with an empty scene
 /// (M0 behaviour: window + background clear only).
 pub fn run<C: ComponentName>(component: C) {
-    run_with_scene(component, Arc::new(|_, _| Vec::new()));
+    run_with_scene(component, Arc::new(|_, _, _| Vec::new()));
 }

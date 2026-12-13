@@ -63,3 +63,13 @@ here with the milestone that will revisit it.
   (b) `box-sizing: content-box` is now honored when explicitly set
   (`ComputedStyle.box_sizing_content`), with border-box remaining
   the RuSS default.
+- **M3 text approximations:** one bundled font family only (Inter
+  Regular/Medium/Bold) — no system-font fallback, no `font-family`
+  list matching yet; one style per text node (no inline rich spans);
+  `text-align: justify` maps to Start; the glyph atlas is a single
+  2048² texture with full-repack-on-overflow (fine at UI scale, not a
+  paging design); paint resolves `%` padding on text nodes against
+  the node's own width (layout itself is exact inside Taffy). The
+  line-breaker diverges from Chromium at some widths (120px:
+  ours 5 lines vs Chromium 4) — accepted engine difference, see
+  `docs/decisions.md` (M3).

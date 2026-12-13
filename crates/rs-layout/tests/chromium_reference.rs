@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use rs_layout::{NodeArena, NodeId, NodeKind, compute_layout, compute_styles};
+use rs_layout::{LayoutTextEngine, NodeArena, NodeId, NodeKind, compute_layout, compute_styles};
 use rs_style::parse::parse_stylesheet;
 
 const TOL: f32 = 0.75;
@@ -26,7 +26,23 @@ fn fixture_css(html: &str) -> String {
     // Strip Chromium-only scaffolding: the `* { box-sizing }` fairness
     // rule (RuSS defaults to border-box) and the html/body margin reset
     // (RuSS has no body element; the arena root is the canvas).
-    html[start..end]
+    let css = &html[start..end];
+    // Drop @font-face blocks (Chromium-only scaffolding; RuSS always
+    // shapes with the bundled Inter, which is the same file the
+    // fixture points Chromium at).
+    let mut cleaned = String::new();
+    let mut rest = css;
+    while let Some(pos) = rest.find("@font-face") {
+        cleaned.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(brace) = tail.find('{') else { break };
+        let Some(close) = tail[brace..].find('}') else {
+            break;
+        };
+        rest = &tail[brace + close + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
         .lines()
         .filter(|l| !l.contains("box-sizing") && !l.contains("html, body"))
         .collect::<Vec<_>>()
@@ -34,10 +50,17 @@ fn fixture_css(html: &str) -> String {
 }
 
 /// `(data-r key, classes)` per element, in document order.
-fn fixture_tree(html: &str) -> Vec<(String, Vec<String>)> {
+/// `(data-r key, classes, text)` per element, in document order.
+/// `text` is the content of an optional `<span>...</span>`
+/// child (M3 text fixtures): the harness creates a real text leaf
+/// under that element with the same string Chromium lays out.
+fn fixture_tree(html: &str) -> Vec<(String, Vec<String>, String)> {
     // Fixtures write `<div data-r="root" class="case ...">`.
     let mut out = Vec::new();
-    let mut rest = html;
+    // Never scan inside <script> (the dump-dom snippet references
+    // [data-r="root"] itself).
+    let body_html = html.split("<script>").next().unwrap_or(html);
+    let mut rest = body_html;
     while let Some(pos) = rest.find("data-r=") {
         let tail = &rest[pos..];
         let q1 = tail.find('"').unwrap();
@@ -50,8 +73,26 @@ fn fixture_tree(html: &str) -> Vec<(String, Vec<String>)> {
             .and_then(|s| s.split('"').next())
             .map(|s| s.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default();
-        out.push((key, classes));
-        rest = after;
+        // Optional text span inside this element: <span>words</span>
+        // (text fixtures, M3). Bounded by this element's </div> so a
+        // following sibling's span is never grabbed by accident.
+        let text = {
+            let close = after.find("</div>").unwrap_or(after.len());
+            let window = &after[..close];
+            window
+                .split("<span>")
+                .nth(1)
+                .and_then(|t| t.split("</span>").next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        out.push((key, classes, text.clone()));
+        // Advance past the span content (if any) so the `data-r`
+        // search cannot re-match inside it.
+        rest = match after.find("</span>") {
+            Some(sp) if !text.is_empty() => &after[sp + "</span>".len()..],
+            _ => after,
+        };
     }
     out
 }
@@ -149,7 +190,7 @@ fn chromium_reference_suite() {
         let mut arena = NodeArena::new();
         let mut ids: HashMap<String, NodeId> = HashMap::new();
         let mut root: Option<NodeId> = None;
-        for (key, classes) in &tree {
+        for (key, classes, text) in &tree {
             let class_refs: Vec<&str> = classes.iter().map(String::as_str).collect();
             let parent = if key == "root" { None } else { root };
             let id = arena.create(NodeKind::element("div").with_classes(&class_refs), parent);
@@ -157,11 +198,19 @@ fn chromium_reference_suite() {
                 root = Some(id);
             }
             ids.insert(key.clone(), id);
+            if !text.is_empty() {
+                let _ = arena.create(NodeKind::Text(text.clone()), Some(id));
+            }
         }
         let (rules, warnings) = parse_stylesheet(&fixture_css(&html), &format!("{name}.html"));
         assert!(warnings.is_empty(), "{name} warnings: {warnings:?}");
         let styles = compute_styles(&arena, &rules);
-        let laid = compute_layout(&arena, &styles, (800.0, 600.0));
+        let laid = compute_layout(
+            &arena,
+            &styles,
+            &mut LayoutTextEngine::new(),
+            (800.0, 600.0),
+        );
         for (key, e) in expect {
             assert!(
                 ids.contains_key(key.as_str()),

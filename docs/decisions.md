@@ -155,3 +155,60 @@ examples, so reproducible builds beat library convention.
   than retrofitting measurement.
 - Tags: `m1` added retroactively at `6562895`; every milestone now
   has a rollback point.
+
+## M3 — text (2026-12-13)
+
+- **Bundled font: Inter 4.1 statics** (Regular/Medium/Bold) from the
+  official rsms/inter release, embedded via `include_bytes!` with the
+  SIL OFL 1.1 license (`crates/rs-render/assets/fonts/OFL-LICENSE.txt`).
+  Static faces (not the variable font) make weight mapping
+  deterministic: 400 → Regular, 500–699 → Medium, 700+ → Bold.
+  System fonts are deliberately *excluded*: cosmic-text 0.19's
+  `FontSystem::new_with_fonts` also calls `db.load_system_fonts()`,
+  which would make shaping machine-dependent — so the `FontSystem`
+  is built from a hand-made `fontdb::Database` loaded with only the
+  three bundled faces. System fallback is deferred (see
+  `docs/deferred.md`).
+- **cosmic-text 0.19.0**, fetched current from crates.io (sparse
+  index), not from the local cache. It re-exports its fontdb 0.23 as
+  `cosmic_text::fontdb`; there is intentionally **no direct fontdb
+  dependency** (a second fontdb version's `ID`/`Source` types don't
+  match). Shaping is logical-px and cache-keyed by
+  (text, size, weight, line-height, letter-spacing, align, width);
+  the `shaping_runs()` instrumentation counter increments only on a
+  cache miss, so tests can prove an unchanged node is not reshaped
+  and a resize reshapes only at the new width.
+- **Two cosmic-text facts found numerically:** (a) `Attrs::letter_spacing`
+  is in EM units (1.0 ≈ +font_size px/glyph) while CSS is px — we
+  convert (value / font_size) when building attrs; (b) `layout_runs`
+  `line_y` is a baseline measured from the buffer top, so glyph
+  origins are re-based by the first run's `line_y - line_height` to
+  get CSS line-box coordinates (height = lines × line-height).
+- **Physical-size rasterization + one-atlas repack policy.** Glyphs
+  rasterize at `font_size × scale` (logical raster scaled up would
+  be blurry at 2x) into a single 2048² R8_unorm atlas, shelf-packed,
+  one texture live at a time. Only when a *new* glyph at the current
+  scale overflows does everything repack (and the text vertex cache
+  rebuilds, like a scene change). Scale changes repack too — the
+  shaping cache is logical-px keyed, so a scale change never
+  reshapes. `PlacedGlyph` carries cosmic's opaque `fontdb::ID`
+  verbatim (0.23's slotmap ID has no public inner to reduce to).
+- **Rounding (m2.1 item 4) resolved:** logical-space Taffy rounding
+  stays off permanently — snapping in logical px is wrong at 2x.
+  Physical correctness comes from drawing in physical px: rects are
+  scaled at compile (M1) and glyphs rasterize at physical size (M3).
+- **Taffy measure wiring:** text leaves carry the arena `NodeId` as
+  Taffy context and their own computed style; the measure closure
+  shapes at the available width and delegates to
+  `taffy::compute_leaf_layout`, which applies padding/border and
+  min/max clamping around the *content* size we return. One
+  `TextEngine` (the renderer's) is shared by layout, paint and
+  raster through the platform `SceneFn`, so all three hit the same
+  shaping cache.
+- **Chromium line-break divergence (accepted):** at 120px,
+  cosmic-text wraps "the quick brown fox jumps over the lazy dog
+  and runs far away" (16px/20px Inter) into 5 lines where Chromium
+  takes 4; both agree at 140px (4 lines). Different shaping engines
+  legitimately break lines differently at the margin; the text
+  fixtures (`text-wrap` at 140px, `text-spacing` at 600px) assert
+  agreement where the engines agree, within the suite's 0.75px.

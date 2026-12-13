@@ -15,3 +15,7 @@ pollster.workspace = true
 thiserror.workspace = true
 
 bytemuck = { version = "1", features = ["derive"] }
+cosmic-text.workspace = true
+# No direct fontdb dep: cosmic-text 0.19 re-exports its fontdb 0.23
+# (`cosmic_text::fontdb`); a second fontdb version would make ID/Source
+# types mismatch CacheKey. PlacedGlyph carries that ID verbatim.

@@ -14,6 +14,8 @@
 pub mod display_list;
 pub mod instrumentation;
 pub mod pipeline;
+pub mod text;
+pub mod text_pipeline;
 
 use std::sync::Arc;
 
@@ -50,6 +52,15 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     pipeline: RectPipeline,
+    /// Glyph atlas pipeline (M3). `None`-less: created once at startup;
+    /// text draws are skipped entirely when the scene has no text.
+    text_pipeline: text_pipeline::TextPipeline,
+    /// Shaping/raster engine (M3): bundled Inter only.
+    text_engine: text::TextEngine,
+    /// Swash raster cache paired with `text_engine` (M3).
+    swash: cosmic_text::SwashCache,
+    /// Compiled glyph vertices for `scene_cache`.
+    glyph_vertex_cache: Vec<text_pipeline::GlyphVertex>,
     /// Last scene actually drawn. `None` = never drawn / invalidated.
     scene_cache: Option<Vec<DrawCmd>>,
     /// Compiled vertices for `scene_cache` (scale applied).
@@ -87,12 +98,17 @@ impl Renderer {
             .ok_or(RendererError::NoSurfaceFormat)?;
         surface.configure(&device, &config);
         let pipeline = RectPipeline::new(&device, config.format);
+        let text_pipeline = text_pipeline::TextPipeline::new(&device, config.format);
         Ok(Self {
             device,
             queue,
             surface,
             config,
             pipeline,
+            text_pipeline,
+            text_engine: text::TextEngine::new(),
+            swash: cosmic_text::SwashCache::new(),
+            glyph_vertex_cache: Vec::new(),
             scene_cache: None,
             vertex_cache: Vec::new(),
             vertex_scale: 1.0,
@@ -132,6 +148,14 @@ impl Renderer {
     /// `redraw` recompiles vertices even for an identical scene.
     pub fn mark_dirty(&mut self) {
         self.scene_cache = None;
+        self.glyph_vertex_cache.clear();
+    }
+
+    /// The text engine (shaping cache + bundled Inter). The platform
+    /// layer uses this so layout, paint and rasterization share ONE
+    /// shaping cache — the M3 narrow-invalidation guarantee.
+    pub fn text_engine(&mut self) -> &mut text::TextEngine {
+        &mut self.text_engine
     }
 
     /// Draw `scene` (logical px) at `scale` (logical→physical), but only
@@ -142,16 +166,35 @@ impl Renderer {
     /// in a loop, and idle windows therefore draw zero frames.
     pub fn redraw(&mut self, scene: &[DrawCmd], scale: f32, clear_color: wgpu::Color) -> bool {
         let scale_changed = (scale - self.vertex_scale).abs() > f32::EPSILON;
-        if !self.scene_dirty(scene) && !scale_changed {
+        let scene_changed = self.scene_dirty(scene);
+        if !scene_changed && !scale_changed {
             return false;
         }
-        if self.scene_dirty(scene) {
+        if scene_changed {
             instrumentation::inc_rebuilds();
             self.scene_cache = Some(scene.to_vec());
         }
-        if scale_changed || self.vertex_cache.is_empty() {
+        // Recompile BOTH caches whenever the scene or the scale changed.
+        // (Keying only off scale/emptiness would draw stale vertices for
+        // a new scene at the same scale — glyphs included.)
+        if scene_changed || scale_changed || self.vertex_cache.is_empty() {
             self.vertex_cache = display_list::compile(scene, scale);
             self.vertex_scale = scale;
+        }
+        if scene_changed || scale_changed || self.glyph_vertex_cache.is_empty() {
+            let (glyphs, repacked) = text_pipeline::compile_text(
+                scene,
+                &mut self.text_engine,
+                &mut self.swash,
+                &mut self.text_pipeline.atlas,
+                scale,
+            );
+            let _ = repacked; // upload below is unconditional (see above)
+            self.glyph_vertex_cache = glyphs;
+            // Always re-upload after a compile: a repack may have reset
+            // the atlas, and entries added since the last upload only
+            // exist in CPU pixels until now.
+            self.text_pipeline.atlas.upload(&self.queue);
         }
         self.present(&self.vertex_cache.clone(), scale, clear_color)
     }
@@ -211,6 +254,16 @@ impl Renderer {
                 [self.config.width as f32, self.config.height as f32],
                 scale,
             );
+            // Text pass (M3): glyphs over rects, same render pass.
+            let glyphs = std::mem::take(&mut self.glyph_vertex_cache);
+            self.text_pipeline.draw(
+                &self.device,
+                &self.queue,
+                &mut pass,
+                &glyphs,
+                [self.config.width as f32, self.config.height as f32],
+            );
+            self.glyph_vertex_cache = glyphs;
         }
         self.queue.submit([encoder.finish()]);
         frame.present();

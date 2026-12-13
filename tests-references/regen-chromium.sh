@@ -11,6 +11,7 @@ cases = {}
 for html in sorted(pathlib.Path(".").glob("*.html")):
     name = html.stem
     dom = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+                          "--allow-file-access-from-files",
                           "--window-size=800,600", "--virtual-time-budget=3000",
                           "--dump-dom", f"file://{html.resolve()}"],
                          capture_output=True, text=True, timeout=60).stdout
@@ -22,7 +23,7 @@ for html in sorted(pathlib.Path(".").glob("*.html")):
     cases[name] = json.loads(htmllib.unescape(m.group(1)))
 out = {
   "generated_by": "tests-references/regen-chromium.sh",
-  "note": "Rects are [x,y,width,height] from getBoundingClientRect() in headless Chromium, body margin 0, *{box-sizing:border-box}. Keys: root, k0..kN in document order. Regenerate rather than hand-editing.",
+  "note": "Rects are [x,y,width,height] from getBoundingClientRect() in headless Chromium, body margin 0, *{box-sizing:border-box}. Keys: root, k0..kN in document order. Text cases (text-*) measure a <span> of real words shaped with the bundled Inter (@font-face). Regenerate rather than hand-editing.",
   "cases": {k: cases[k] for k in sorted(cases)},
 }
 pathlib.Path("expected.json").write_text(json.dumps(out, indent=1) + "\n")

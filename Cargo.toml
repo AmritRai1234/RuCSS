@@ -62,6 +62,13 @@ pollster = "0.4"
 #   come from the parser's own crate rather than a parallel impl.
 #   `static-self`: lightningcss `into_owned` support (owned sheets).
 taffy = { version = "0.16", features = ["flexbox", "block_layout", "grid"] }
+# M3 addition (current crates.io per review instruction, fetched online):
+# cosmic-text 0.19.0 — text shaping/layout + fontdue glyph rasterization
+# (spec §5/§9). Default features include std + fontdb system-font load;
+# we only use the FontSystem/Buffer shaping API + `Cursor`/metrics and
+# embed one bundled font (Inter, OFL) instead of system fonts, so tests
+# are deterministic machine-to-machine.
+cosmic-text = "0.19"
 lightningcss = { version = "=1.0.0-alpha.72", features = ["into_owned"] }
 parcel_selectors = "0.28"
 static-self = "=0.1.2"

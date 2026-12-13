@@ -43,14 +43,18 @@ fn main() {
 Built milestone-by-milestone from
 [`CSS-First Rust UI Framework Build Specification.md`](CSS-First%20Rust%20UI%20Framework%20Build%20Specification.md)
 (see its §12). **M0 (workspace + window), M1 (SDF drawing primitives,
-instrumentation counters, HiDPI) and M2 (CSS style engine + Taffy layout)
-are done**; the `component!` macro above is still a stub — real expansion
-lands at M8. M2 parses real CSS with lightningcss (error recovery:
-unknown properties warn with file/line and styling continues), matches
-selectors via parcel_selectors/Servo lineage, cascades with
-specificity/order/inheritance/`var()`, and lays out with Taffy —
-verified numerically against a Chromium `getBoundingClientRect()`
-reference in tests, not by screenshot.
+instrumentation counters, HiDPI), M2 (CSS style engine + Taffy layout)
+and M3 (text: bundled Inter, cosmic-text shaping, physical-size glyph
+atlas) are done**; the `component!` macro above is still a stub — real
+expansion lands at M8. M2 parses real CSS with lightningcss (error
+recovery: unknown properties warn with file/line and styling
+continues), matches selectors via parcel_selectors/Servo lineage,
+cascades with specificity/order/inheritance/`var()`, and lays out with
+Taffy — verified numerically against a Chromium
+`getBoundingClientRect()` reference (19 cases in `tests-references/`)
+in tests, not by screenshot. M3 shapes text through Taffy's measure
+function with a per-constraint cache (counter-proven narrow
+invalidation) and rasterizes glyphs at physical pixel size.
 
 | Crate | Role | Milestone |
 |---|---|---|
@@ -73,6 +77,7 @@ Design choices made along the way are recorded in
 cargo run --example rs-window   # M0: solid-color window (honest stub demo)
 cargo run --example rs-card     # M1: SDF rounded card + button, idle = 0% CPU
 cargo run --example rs-layout   # M2: CSS string -> cascade -> Taffy -> paint
+cargo run --example rs-text     # M3: styled text, wrap/reflow, sharp at 2x
 cargo test                      # workspace unit tests
 cargo clippy --all-targets -- -D warnings && cargo fmt --check
 ```

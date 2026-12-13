@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<!-- DO NOT EDIT CSS NUMBERS BY HAND — regenerate expected.json with
+     tests-references/regen-chromium.sh. Text fixtures shape with the
+     SAME bundled Inter the Rust tests use (@font-face below). -->
+<html><head><style>
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+@font-face { font-family: Inter; src: url("../../../crates/rs-render/assets/fonts/Inter-Regular.ttf"); }
+
+.case{width:140px;font-size:16px;line-height:20px;font-family:Inter;color:#fff}
+</style></head><body>
+<div data-r="root" class="case"><span>the quick brown fox jumps over the lazy dog and runs far away</span></div>
+<script>
+const r = document.querySelector('[data-r="root"]').getBoundingClientRect();
+document.body.innerHTML = '<pre id="out">' + JSON.stringify({root:[r.x,r.y,r.width,r.height]}) + '</pre>';
+</script>
+</body></html>

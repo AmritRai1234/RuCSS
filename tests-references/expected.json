@@ -1,6 +1,6 @@
 {
  "generated_by": "tests-references/regen-chromium.sh",
- "note": "Rects are [x,y,width,height] from getBoundingClientRect() in headless Chromium, body margin 0, *{box-sizing:border-box}. Keys: root, k0..kN in document order. Regenerate rather than hand-editing.",
+ "note": "Rects are [x,y,width,height] from getBoundingClientRect() in headless Chromium, body margin 0, *{box-sizing:border-box}. Keys: root, k0..kN in document order. Text cases (text-*) measure a <span> of real words shaped with the bundled Inter (@font-face). Regenerate rather than hand-editing.",
  "cases": {
   "absolute": {
    "root": [
@@ -334,6 +334,46 @@
     0,
     40,
     20
+   ]
+  },
+  "text-bold": {
+   "root": [
+    0,
+    0,
+    400,
+    20
+   ]
+  },
+  "text-center": {
+   "root": [
+    0,
+    0,
+    300,
+    28
+   ]
+  },
+  "text-spacing": {
+   "root": [
+    0,
+    0,
+    600,
+    20
+   ]
+  },
+  "text-wide": {
+   "root": [
+    0,
+    0,
+    600,
+    20
+   ]
+  },
+  "text-wrap": {
+   "root": [
+    0,
+    0,
+    140,
+    80
    ]
   }
  }

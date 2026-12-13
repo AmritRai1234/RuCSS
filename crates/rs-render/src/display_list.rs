@@ -13,6 +13,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::text::PlacedGlyph;
+
 // Zeroable/Pod via derive (not a manual unsafe impl): Vertex is repr(C)
 // with only f32/[f32; N] fields, no padding-sensitive layout (offsets
 // 0,8,16,24,28,32,48, size 64). This keeps the workspace at
@@ -35,7 +37,7 @@ pub struct RoundedRect {
 }
 
 /// One drawable entry in a display list.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DrawCmd {
     /// Solid-filled rounded rectangle, optionally bordered.
     RoundedRect {
@@ -45,11 +47,23 @@ pub enum DrawCmd {
         height: f32,
         style: RoundedRect,
     },
+    /// A shaped run of glyphs (M3). `(x, y)` is the text box's
+    /// logical top-left; glyph pen positions are relative to it.
+    /// `color` is linear RGBA (straight, like rect fills); glyph
+    /// coverage comes from the atlas texture at draw time.
+    TextRun {
+        x: f32,
+        y: f32,
+        glyphs: Vec<PlacedGlyph>,
+        color: [f32; 4],
+    },
 }
 
 impl DrawCmd {
-    /// The rect this command paints (logical px).
-    pub const fn bounds(self) -> (f32, f32, f32, f32) {
+    /// The rect this command paints (logical px). For a text run it
+    /// is the nominal box origin with zero size — hit-testing text
+    /// uses the layout rect, not the display command.
+    pub fn bounds(&self) -> (f32, f32, f32, f32) {
         match self {
             DrawCmd::RoundedRect {
                 x,
@@ -57,7 +71,8 @@ impl DrawCmd {
                 width,
                 height,
                 ..
-            } => (x, y, width, height),
+            } => (*x, *y, *width, *height),
+            DrawCmd::TextRun { x, y, .. } => (*x, *y, 0.0, 0.0),
         }
     }
 }
@@ -95,13 +110,18 @@ pub struct Vertex {
 pub fn compile(cmds: &[DrawCmd], scale: f32) -> Vec<Vertex> {
     let mut out = Vec::with_capacity(cmds.len() * 6);
     for cmd in cmds {
+        // Text runs compile through the atlas pipeline, not here.
         let DrawCmd::RoundedRect {
             x,
             y,
             width,
             height,
             style,
-        } = *cmd;
+        } = cmd
+        else {
+            continue;
+        };
+        let (x, y, width, height, style) = (*x, *y, *width, *height, *style);
         let (x0, y0) = (x, y);
         let (x1, y1) = (x + width, y + height);
         let center = [x + width * 0.5, y + height * 0.5];

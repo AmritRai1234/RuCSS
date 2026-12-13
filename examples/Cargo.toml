@@ -22,3 +22,7 @@ path = "rs_card.rs"
 [[example]]
 name = "rs-layout"
 path = "rs_layout.rs"
+
+[[example]]
+name = "rs-text"
+path = "rs_text.rs"

@@ -15,7 +15,7 @@ pub mod paint;
 pub mod selector_match;
 
 pub use cascade::compute_styles;
-pub use layout::{LayoutResult, compute_layout};
+pub use layout::{LayoutResult, LayoutTextEngine, align_of, compute_layout, text_style_of};
 pub use node::{Node, NodeArena, NodeId, NodeKind};
 pub use paint::paint_snapshot;
 
