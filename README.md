@@ -1,4 +1,4 @@
-# RuSS
+# RuCSS
 
 A CSS-first native UI framework in Rust — **no browser, no DOM, no
 JavaScript engine**. UI is written in Rust, styled with a CSS subset, laid
