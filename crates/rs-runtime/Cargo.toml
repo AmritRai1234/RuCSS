@@ -1,0 +1,29 @@
+[package]
+name = "rs-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS runtime: node tree, pipeline, holes, animations (spec §4/§9)."
+
+[lints]
+workspace = true
+
+[features]
+# Dev metadata surface (M8.2 codegen); empty until then.
+hot-reload = []
+
+[dependencies]
+taffy.workspace = true
+rs-style = { path = "../rs-style" }
+lightningcss.workspace = true
+parcel_selectors.workspace = true
+rs-render = { path = "../rs-render" }
+rs-reactive.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+# M7 bench: HeadlessRenderer's clear color is wgpu::Color (moved with the tests at M8.0).
+wgpu.workspace = true
+# M8.0: keep the integration suite's public surface = the rs-layout shim,
+# exactly as before the split (byte-identical tests prove it).
+rs-layout = { path = "../rs-layout" }

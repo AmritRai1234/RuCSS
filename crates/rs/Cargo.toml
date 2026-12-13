@@ -10,13 +10,14 @@ workspace = true
 
 [features]
 # Spec §7: dev builds add file watching / hot reload (M4, M9). Off in release.
-hot-reload = ["rs-dev/hot-reload", "rs-macro/hot-reload"]
+hot-reload = ["rs-dev/hot-reload", "rs-macro/hot-reload", "rs-runtime/hot-reload"]
 
 [dependencies]
 rs-macro.workspace = true
 rs-reactive.workspace = true
 rs-style.workspace = true
 rs-layout.workspace = true
+rs-runtime.workspace = true
 rs-render.workspace = true
 rs-platform.workspace = true
 

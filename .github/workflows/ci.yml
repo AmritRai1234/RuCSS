@@ -52,7 +52,7 @@ jobs:
       # in the debug suite above (scaling_structural_flat_1k); timing is
       # only meaningful in release, so it runs ignored locally and here.
       - name: Scaling wall-clock bench (release, 1k/10k/100k)
-        run: cargo test --release -p rs-layout --test acceptance scaling_wallclock -- --ignored --nocapture
+        run: cargo test --release -p rs-runtime --test acceptance scaling_wallclock -- --ignored --nocapture
 
       # Feature-gate proof in CI too: a release build of the public
       # crate must never pull in notify (M4).

@@ -104,4 +104,5 @@ pub use rs_layout as layout;
 pub use rs_platform as platform;
 pub use rs_reactive as reactive;
 pub use rs_render as render;
+pub use rs_runtime as runtime;
 pub use rs_style as style;
