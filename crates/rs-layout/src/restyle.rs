@@ -51,7 +51,7 @@ impl RestyleStats {
 
 /// Which dirty category a field-level diff falls into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Category {
+pub enum Category {
     Layout,
     Paint,
     Composite,
@@ -59,7 +59,7 @@ enum Category {
 
 /// Categorize every `ComputedStyle` field. Font properties are layout:
 /// they change text metrics, which Taffy's measure function consumes.
-fn categorize(old: &ComputedStyle, new: &ComputedStyle) -> Option<Category> {
+pub fn categorize(old: &ComputedStyle, new: &ComputedStyle) -> Option<Category> {
     // --- layout-affecting ---
     if old.display != new.display
         || old.flex_direction != new.flex_direction
@@ -107,7 +107,12 @@ fn categorize(old: &ComputedStyle, new: &ComputedStyle) -> Option<Category> {
         return Some(Category::Paint);
     }
     // --- composite-only ---
-    if old.opacity != new.opacity
+    // M6: cursor/pointer-events/z-index need a fresh hit test, not a
+    // layout or paint pass — they ride the frame as composite work.
+    if old.cursor != new.cursor
+        || old.pointer_events != new.pointer_events
+        || old.z_index != new.z_index
+        || old.opacity != new.opacity
         || old.transform != new.transform
         || old.scale != new.scale
         || old.translate != new.translate

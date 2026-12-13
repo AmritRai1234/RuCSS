@@ -12,7 +12,7 @@ pub mod computed;
 pub mod parse;
 pub mod values;
 
-pub use computed::ComputedStyle;
+pub use computed::{ComputedStyle, Cursor, Display, Overflow, PointerEvents, Position};
 pub use parse::{CssLevel, CssWarning, StyleRuleOwned, parse_stylesheet};
 
 /// Which pipeline stages a style change must re-run (spec §6 table).

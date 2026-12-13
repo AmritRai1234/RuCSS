@@ -2183,6 +2183,7 @@ dependencies = [
  "rs-render",
  "rs-style",
  "taffy",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -2198,6 +2199,7 @@ dependencies = [
 name = "rs-platform"
 version = "0.1.0"
 dependencies = [
+ "rs-layout",
  "rs-reactive",
  "rs-render",
  "wgpu",

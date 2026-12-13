@@ -203,7 +203,7 @@ impl PaintCache {
         rects: &HashMap<NodeId, Rect>,
         engine: &mut TextEngine,
     ) -> Vec<DrawCmd> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.frags.len());
         for id in arena.preorder() {
             let Some(rect) = rects.get(&id) else { continue };
             let Some(style) = styles.get(&id) else {
@@ -241,7 +241,14 @@ impl PaintCache {
                 }
             }
             // Box fragment (local origin at the box corner).
-            if rect.width > 0.0 && rect.height > 0.0 {
+            if rect.width > 0.0
+                && rect.height > 0.0
+                && (style.background[3] > 0.0
+                    || style.border_width[0] > 0.0
+                    || style.border_width[1] > 0.0
+                    || style.border_width[2] > 0.0
+                    || style.border_width[3] > 0.0)
+            {
                 let key = box_frag_key(style, rect);
                 if let FragKey::Box {
                     width,

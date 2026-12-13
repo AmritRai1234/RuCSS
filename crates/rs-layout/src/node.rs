@@ -112,6 +112,12 @@ pub struct InteractionState {
     pub hovered: bool,
     pub active: bool,
     pub focused: bool,
+    /// `:focus-visible` (M6): true only when the current focus was
+    /// given by keyboard — a mouse click focuses without setting
+    /// this, so mouse users do not get a keyboard focus ring. Kept
+    /// separate from `focused` (selector matching used to alias the
+    /// two; M6 splits them).
+    pub focus_visible: bool,
     pub disabled: bool,
 }
 

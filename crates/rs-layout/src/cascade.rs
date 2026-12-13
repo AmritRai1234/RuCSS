@@ -44,6 +44,25 @@ fn is_inherited(name: &str) -> bool {
         )
 }
 
+/// Compute the style of exactly one node (M6 interaction restyle).
+///
+/// This is NOT a cheap subset of [`compute_styles`]: it runs the
+/// same per-node cascade — matching, inheritance from the parent's
+/// *current* style in `inherited_from`, `var()` resolution — for the
+/// one node, which also reads the arena for selector matching
+/// (descendant/sibling combinators look at ancestors/siblings; the
+/// arena is borrowed read-only and the caller reloads styles after
+/// mutating interaction flags). The per-node body is shared with
+/// `compute_styles` so the two paths cannot drift.
+pub fn compute_style_one(
+    arena: &NodeArena,
+    rules: &[StyleRuleOwned],
+    id: NodeId,
+    inherited_from: Option<&ComputedStyle>,
+) -> ComputedStyle {
+    compute_node_style(arena, rules, id, inherited_from)
+}
+
 /// Compute styles for every element in the arena (preorder, so a
 /// parent's computed style is ready when a child inherits from it).
 /// Text nodes get their parent's inherited subset (they carry no
@@ -54,66 +73,72 @@ pub fn compute_styles(
 ) -> HashMap<NodeId, ComputedStyle> {
     let mut out: HashMap<NodeId, ComputedStyle> = HashMap::new();
     for id in arena.preorder() {
-        let node = match arena.get(id) {
-            Some(n) => n,
-            None => continue,
-        };
-        let parent_style = node.parent.and_then(|p| out.get(&p)).cloned();
-
-        // 1. Start from inherited values (or initial values at root).
-        let base = match &parent_style {
-            Some(p) => inherit(p),
-            None => ComputedStyle::default(),
-        };
-
-        // 2. Gather matching declarations with cascade keys.
-        //    key = (important, specificity, rule_order, decl_index)
-        type CascadeKey = (bool, u32, u32, u32);
-        let mut matched: Vec<(CascadeKey, String, String)> = Vec::new();
-        if node.kind.is_element() {
-            for rule in rules {
-                if !matches_selector_list(arena, id, &rule.selectors) {
-                    continue;
-                }
-                let specificity = selector_list_specificity(&rule.selectors);
-                for (i, d) in rule.declarations.iter().enumerate() {
-                    matched.push((
-                        (d.important, specificity, rule.order, i as u32),
-                        d.name.clone(),
-                        d.value.clone(),
-                    ));
-                }
-            }
-        }
-        matched.sort_by_key(|a| a.0);
-
-        // 3. Custom properties first (they feed var()): apply cascaded
-        //    `--*` in order onto the inherited set.
-        let mut style = base;
-        for (_, name, value) in matched.iter().filter(|(_, n, _)| n.starts_with("--")) {
-            style.custom_properties.insert(name.clone(), value.clone());
-        }
-
-        // 4. Regular declarations in cascade order. var() resolves
-        //    against the step-3 custom map; failures skip the
-        //    declaration (unset semantics).
-        let custom_snapshot = style.custom_properties.clone();
-        for (_, name, value) in matched.iter().filter(|(_, n, _)| !n.starts_with("--")) {
-            match resolve_vars(value, &custom_snapshot) {
-                Some(resolved) => style.apply_declaration(name, &resolved),
-                None => {
-                    // Invalid at computed-value time: for inherited
-                    // properties the inherited value (already in
-                    // `style` from step 1, unless a *lower*-cascade
-                    // declaration set it — acceptable M2 semantics)
-                    // stands; for others nothing changes.
-                }
-            }
-        }
-
+        let parent_style = arena
+            .get(id)
+            .and_then(|n| n.parent)
+            .and_then(|p| out.get(&p))
+            .cloned();
+        let style = compute_node_style(arena, rules, id, parent_style.as_ref());
         out.insert(id, style);
     }
     out
+}
+
+/// Per-node cascade body shared by `compute_styles` (whole tree) and
+/// `compute_style_one` (one node, M6 interaction restyle): inherit
+/// from `parent_style`, gather matching declarations ordered by
+/// (important, specificity, rule order, declaration index), apply
+/// custom properties first, then regular declarations with `var()`.
+fn compute_node_style(
+    arena: &NodeArena,
+    rules: &[StyleRuleOwned],
+    id: NodeId,
+    parent_style: Option<&ComputedStyle>,
+) -> ComputedStyle {
+    let node = match arena.get(id) {
+        Some(n) => n,
+        None => return ComputedStyle::default(),
+    };
+    let base = match parent_style {
+        Some(p) => inherit(p),
+        None => ComputedStyle::default(),
+    };
+    // 1. Gather matching declarations with cascade keys.
+    //    key = (important, specificity, rule_order, decl_index)
+    type CascadeKey = (bool, u32, u32, u32);
+    let mut matched: Vec<(CascadeKey, String, String)> = Vec::new();
+    if node.kind.is_element() {
+        for rule in rules {
+            if !matches_selector_list(arena, id, &rule.selectors) {
+                continue;
+            }
+            let specificity = selector_list_specificity(&rule.selectors);
+            for (i, d) in rule.declarations.iter().enumerate() {
+                matched.push((
+                    (d.important, specificity, rule.order, i as u32),
+                    d.name.clone(),
+                    d.value.clone(),
+                ));
+            }
+        }
+    }
+    matched.sort_by_key(|a| a.0);
+    // 2. Custom properties first (they feed var()): apply cascaded
+    //    `--*` onto the inherited set.
+    let mut style = base;
+    for (_, name, value) in matched.iter().filter(|(_, n, _)| n.starts_with("--")) {
+        style.custom_properties.insert(name.clone(), value.clone());
+    }
+    // 3. Regular declarations in cascade order. var() resolves
+    //    against the step-2 custom map; failures skip the
+    //    declaration (unset semantics).
+    let custom_snapshot = style.custom_properties.clone();
+    for (_, name, value) in matched.iter().filter(|(_, n, _)| !n.starts_with("--")) {
+        if let Some(resolved) = resolve_vars(value, &custom_snapshot) {
+            style.apply_declaration(name, &resolved);
+        }
+    }
+    style
 }
 
 /// The inherited subset of `parent`, as a fresh starting style:
@@ -127,6 +152,9 @@ fn inherit(parent: &ComputedStyle) -> ComputedStyle {
         line_height: parent.line_height,
         letter_spacing: parent.letter_spacing,
         text_align: parent.text_align,
+        // M6: cursor and pointer-events inherit in CSS.
+        cursor: parent.cursor,
+        pointer_events: parent.pointer_events,
         custom_properties: parent.custom_properties.clone(),
         ..ComputedStyle::default()
     };
@@ -168,6 +196,10 @@ pub fn is_layout_property(name: &str) -> bool {
             | "line-height"
             | "letter-spacing"
             | "text-align"
+            // M6: hit-test / stacking inputs — not layout properties.
+            | "cursor"
+            | "pointer-events"
+            | "z-index"
     ) && !name.starts_with("--")
 }
 

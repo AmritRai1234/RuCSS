@@ -59,3 +59,17 @@ jobs:
             exit 1
           fi
           echo "OK: no notify in release tree of rs"
+
+      # Panic strategy (M5 follow-up 2 / M6): the reactive core
+      # catches handler/effect panics with catch_unwind, which only
+      # works under panic="unwind". Apps built on the framework own
+      # their release profile, so fail loudly if any Cargo.toml in
+      # the tree sets abort — silently, a handler panic would kill
+      # the whole app instead of marking the effect failed.
+      - name: No panic = "abort" in any release profile
+        run: |
+          if grep -rn 'panic\s*=\s*"abort"' --include="Cargo.toml" . ; then
+            echo "::error::panic=\"abort\" found — RuSS requires panic=\"unwind\" (reactive catch_unwind)"
+            exit 1
+          fi
+          echo "OK: no panic=abort anywhere (default unwind)"

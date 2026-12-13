@@ -11,6 +11,7 @@
 //! reference the differential fuzz compares against.
 
 pub mod cascade;
+pub mod input;
 pub mod layout;
 pub mod node;
 pub mod paint;
@@ -20,6 +21,7 @@ pub mod selector_match;
 pub mod tree;
 
 pub use cascade::compute_styles;
+pub use input::{Event, EventKind, InputDispatcher, InputEvent, Key, MouseButton, TextFieldState};
 pub use layout::{
     LayoutResult, LayoutTextEngine, align_of, compute_layout, compute_layout_counted, text_style_of,
 };
@@ -27,6 +29,7 @@ pub use node::{Node, NodeArena, NodeId, NodeKind};
 pub use paint::{PaintCache, paint_snapshot};
 pub use pipeline::{FrameOutcome, Pipeline};
 pub use restyle::{RestyleStats, apply_styles, apply_styles_with_stats, union_dirty};
+pub use rs_style::Cursor as CssCursor;
 pub use tree::{LayoutTree, TreeLayout};
 
 /// Borrowed node reference (arena + id) used by selector matching.

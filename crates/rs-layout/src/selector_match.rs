@@ -205,7 +205,8 @@ where
         match pc {
             PseudoClass::Hover => node.interaction.hovered,
             PseudoClass::Active => node.interaction.active,
-            PseudoClass::Focus | PseudoClass::FocusVisible => node.interaction.focused,
+            PseudoClass::Focus => node.interaction.focused,
+            PseudoClass::FocusVisible => node.interaction.focused && node.interaction.focus_visible,
             PseudoClass::FocusWithin => {
                 node.interaction.focused
                     || self.arena.preorder().iter().any(|id| {

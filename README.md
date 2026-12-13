@@ -58,7 +58,13 @@ Signal/Memo/Effect with glitch-free Clean/Check/Dirty marking,
 persistent Taffy tree differentially fuzzed against the rebuild
 reference, local-coordinate paint fragments, and a frame pipeline
 whose counters prove one write = one reshape/restyle/layout-path/
-fragment/frame)**; the `component!`
+fragment/frame), and M6 (input + interaction: synthetic injection
+through the same dispatch as winit, hit-testing with z-order/clip/
+pointer-events/disabled, coalesced hover, capture clicks, bubbling
+with `stop_propagation` in one batch, Tab focus with
+`:focus-visible`, grapheme-cluster text editing with caret blink on a
+timer wake, CSS `cursor:` through winit — all counter-asserted in
+`crates/rs-layout/tests/input.rs`)**; the `component!`
 macro above is still a stub — real expansion lands at M8. M2 parses
 real CSS with lightningcss (error
 recovery: unknown properties warn with file/line and styling
@@ -81,9 +87,9 @@ signal→display-list benchmark.
 | `rs-macro` | `component!` proc-macro | stub → M8/M9 |
 | `rs-reactive` | Signals, memos, effects (thread-local runtime) | M5 |
 | `rs-style` | CSS parse, selector match, computed style | M2 |
-| `rs-layout` | Taffy integration: persistent tree, paint cache, dirty pipeline | M2→M5 |
+| `rs-layout` | Taffy integration: persistent tree, paint cache, dirty pipeline, input dispatch | M2→M6 |
 | `rs-render` | Display list, wgpu renderer, text | M0 clear → M1+ |
-| `rs-platform` | winit window, input, event loop | M0 |
+| `rs-platform` | winit window, event loop, `Session` (owns the pipeline) | M0→M6 |
 | `rs-dev` | Hot-reload watcher (dev feature only) | M4/M9 |
 
 Design choices made along the way are recorded in
@@ -98,9 +104,16 @@ cargo run --example rs-card     # M1: SDF rounded card + button, idle = 0% CPU
 cargo run --example rs-layout   # M2: CSS string -> cascade -> Taffy -> paint
 cargo run --example rs-text     # M3: styled text, wrap/reflow, sharp at 2x
 cargo run --example rs-hot      # M4: edit examples/hot.css live (color=paint-only, padding=relayout, broken syntax=overlay + last good kept)
+cargo run --example rs-form     # M6: hover/press/focus/caret, disabled button, text field (try Tab, typing, emoji backspace)
 cargo test                      # workspace unit tests
 cargo clippy --all-targets -- -D warnings && cargo fmt --check
 ```
+
+> **App authors: keep `panic = "unwind"`** (the default). The reactive
+> core catches handler/effect panics via `catch_unwind` and marks the
+> effect failed; under `panic = "abort"` a handler panic kills the
+> whole app. The workspace sets no panic profile (default unwind);
+> CI fails if any `Cargo.toml` sets `abort` (see `docs/decisions.md`, M6).
 
 ## Design principles (spec §15)
 

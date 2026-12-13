@@ -97,3 +97,28 @@ here with the milestone that will revisit it.
   warning path); `word-break` is in the known-but-uninterpreted list
   and silently ignored. Neither has any effect on breaking long
   words — revisit if long-URL/ID overflow becomes a real UI case.
+- **M6 input deferrals:** copy/paste (no clipboard seam yet) and
+  real IME composition (`Ime::Commit` maps to `TextInput` — the
+  seam exists, composition state does not). Actual scrolling
+  (the `scroll_offsets` hit-test hook is threaded; no scroll
+  containers exist yet). Transforms in hit testing (`to_local`
+  identity until M7). Selection exists only inside fields
+  (shift-arrows + click-drag); no cross-element selection.
+  `cursor: auto` resolves to the same default as `cursor: default`
+  (no per-element-type auto mapping beyond fields→text).
+- **Incremental display list (found by M6 scaling follow-up):**
+  `PaintCache::paint` recomposes the entire display list per
+  frame — O(N) in tree size, one glyph-`Vec` clone per text run.
+  Measured (release, one text change): 0.52 ms @1k nodes,
+  17.6 ms @10k, 248 ms @100k, while layout visits stay at 2 and
+  fragment rebuilds at 1. Fix shape: cache composed `DrawCmd`
+  spans per subtree and recompose only dirty ranges (or share
+  glyph runs behind `Arc`). Revisit before M8's macro generates
+  large trees; UI-scale trees (≤1k) are unaffected.
+- **Caret/selection overlay drawn over glyphs:** pipeline appends
+  overlays after paint, so the selection rect (alpha 0.35) tints
+  text rather than sitting behind it. Reads fine; a z-ordered
+  overlay slot in the display list would put it behind glyphs.
+  (M6 fixed the earlier wart where prefix measurement used a
+  fresh cold `TextEngine` per call — it now uses the pipeline
+  engine.)

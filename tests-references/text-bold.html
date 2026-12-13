@@ -17,6 +17,7 @@ html, body { margin: 0; padding: 0; }
 // measuring synchronously falls back to a system font (M4.2 bug —
 // every text fixture previously recorded fallback-font widths).
 document.fonts.load('700 16px Inter', 'thequickbrownfoxjumpsHelloWorld').then(() => {
+  if (!document.fonts.check('700 16px Inter')) document.getElementById('out').textContent = 'FONT_NOT_LOADED';
   const r = document.querySelector('[data-r="root"]').getBoundingClientRect();
   document.getElementById('out').textContent = JSON.stringify({root:[r.x,r.y,r.width,r.height]});
 });

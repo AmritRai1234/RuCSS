@@ -79,6 +79,10 @@ lru = "0.16"
 # the `hot-reload` feature: release builds must not pull it in
 # (verified with `cargo tree` in the M4 report).
 notify = "9"
+# M6 addition (current crates.io): unicode-segmentation — input
+# editing in grapheme clusters (emoji / combining sequences move
+# and delete whole), per the M6 instruction.
+unicode-segmentation = "1"
 lightningcss = { version = "=1.0.0-alpha.72", features = ["into_owned"] }
 parcel_selectors = "0.28"
 static-self = "=0.1.2"

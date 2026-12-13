@@ -648,3 +648,131 @@ recorded resolutions:
   the platform callback only enqueues a proxy send and never
   touches reactive state, so this is safe by construction. A
   `display:none` root's subtree vanishing is by design (above).
+
+## M6 — input and interaction states (implemented)
+
+- **Synthetic injection = production dispatch.** `InputEvent`
+  (move/press/release/leave/key/text, logical px) goes through
+  `InputDispatcher::dispatch` from both tests and winit
+  (`rs-platform` translates `CursorMoved`/`MouseInput`/
+  `KeyboardInput`/`Ime::Commit`; `MouseInput` carries no position
+  in winit 0.30, so the last moved logical position is reused).
+  Coordinates: `physical_to_logical(physical, scale_factor)` —
+  2x test pins 200 physical = 100 logical.
+- **Hit testing.** Deepest element under the point, children
+  back-to-front ordered by (`z-index`, document order); skips
+  rect-less/`display:none` subtrees, disabled subtrees, and
+  `pointer-events: none` subtrees (documented simplification:
+  CSS would let a child opt back in with `auto`; RuSS inherits the
+  computed value, so `none` makes the whole subtree inert).
+  `overflow: hidden` ancestors thread a clip rect through the
+  recursion. Rects are absolute (composed at layout), so descent
+  checks each node's own rect. Scroll: `HitContext.scroll_offsets`
+  threaded now (always empty); transforms: `to_local` is identity
+  today, M7 replaces the body — call sites never change.
+- **Move coalescing.** `PointerMove` only records the position;
+  hit-testing runs once per frame (step 0) and once more after a
+  layout that moved things (step 4, so an element sliding under a
+  stationary cursor gains hover without a mouse move). A move
+  within the same hover target costs zero frames/restyles — the
+  test asserts `Clean`.
+- **Interaction restyle bounding.** Candidates = changed nodes +
+  their descendants, recomputed per-node via the shared
+  `compute_style_one` body (no drift vs whole-tree cascade).
+  `.btn:hover` restyles exactly 1 node; `.card:hover .title`
+  restyles the title only (counted in `interaction_changed`).
+  Color-only ⇒ zero layout passes. A press that also focuses is
+  still one node's delta. **Fixture-order lesson:** the test
+  initially put `.btn:active` before `.btn:focus` (equal
+  specificity ⇒ focus wins), which made release-after-press a
+  legitimate no-op and the expected Δ==1 wrong; CSS reordered,
+  `:active` last.
+- **Click & capture.** Press captures; release goes to the capture
+  target; `Click` fires iff capture == hit target. Release
+  outside ⇒ no click. Leave clears hover. Hover targets never
+  include disabled subtrees (a disabled button's label cannot be
+  hovered).
+- **Propagation.** Bubbling target→root, `stop_propagation()`
+  checked between ancestors, handler lists cloned (re-entrant
+  registration safe), each phase inside ONE `rs_reactive::batch`;
+  flush + frame happen in `Pipeline::frame`.
+- **Focus.** Tab/Shift-Tab in preorder over visible+focusable
+  (button/input/`tabindex>=0`, not disabled, not `display:none`),
+  wrapping. `:focus-visible` is its own flag (`focus_visible`):
+  keyboard Tab sets it, mouse press clears it — split from
+  `:focus`, which previously aliased it. Enter/Space on a focused
+  button bubble a `Click`. Clicking a non-focusable point blurs.
+  Hover/active/focus flags live in the arena interaction state,
+  so a stylesheet reload (which swaps only the style map) preserves
+  them by construction — tested.
+- **Text field (narrow, per spec).** An `input` element with a
+  text child registered via `Pipeline::bind_field(field,
+  Signal<String>)`. Caret/anchor are GRAPHEME indices
+  (`unicode-segmentation`): backspace/delete remove whole
+  clusters (ZWJ emoji, combining sequences — tested). Insert
+  replaces the selection; commit writes text child + bound signal
+  + bubbles `on_input`. Arrows collapse/extend selection;
+  Home/End = line bounds (Up=Home/Down=End, single-line field);
+  click places caret by shaped grapheme half-widths; drag extends
+  (captured moves dispatch immediately). External signal writes
+  sync back with caret clamped (`sync_from_signals`; equal writes
+  are suppressed by the signal, so typing echo is a no-op).
+- **Caret blink.** Phase derives from a pipeline clock advanced
+  only by the platform's 500 ms `WaitUntil` wake while a field is
+  focused (`blink_active`); blurred ⇒ clock frozen, no wakes,
+  idle stays 0%. Test: 20 ticks ⇒ exactly 20 flips/frames, 0
+  layouts; after blur, `advance_clock` reports no flips. (Fixed
+  during M6: the clock previously kept toggling the phase after
+  blur; it now returns early when no field is focused.)
+- **CSS cursor.** `cursor`/`pointer-events`/`z-index` are computed
+  fields (inherited where CSS says so; categorized Composite in
+  the restyle diff — they need a fresh hit-test, not layout).
+  `cursor_for_hover` resolves the hovered node's cursor (fields
+  default to `text`) and the platform applies it via
+  `Window::set_cursor` every draw.
+- **Session seam.** `rs_platform::Session { pipeline }` +
+  `rs::run_interactive(component, session)`; `rs-platform` now
+  depends on `rs-layout`. **Follow-up 5 decision:** the runtime-
+  crate split is deferred to just before M8 (macro target API),
+  not done piecemeal now; `rs-layout` exposing arena+pipeline+
+  input is the interim single surface, re-exported by `rs`.
+- **Panic strategy (follow-up 2).** The reactive core catches
+  panics via `catch_unwind`, which requires `panic = "unwind"`.
+  The workspace sets NO panic profile (verified: default unwind
+  in dev+release; reviewer's "workspace sets this" corrected —
+  nothing to find). Apps control their own profile, so CI now
+  fails if ANY `Cargo.toml` sets `panic = "abort"` (grep step,
+  probe-verified both ways), and this note + the README state the
+  requirement. Without unwind a handler panic kills the app
+  instead of marking the effect failed.
+
+### M6 follow-ups closed (reviewer's M5 list)
+
+- **(1) Font harness guard.** Every `text-*` fixture and
+  `word-widths.html` now writes a `FONT_NOT_LOADED` marker when
+  `document.fonts.check('<spec>')` is false for the exact spec it
+  loaded; `regen-chromium.sh` exits loudly on the marker.
+  Verified live: regen passes (19 cases) and `expected.json` is
+  byte-identical — Inter genuinely loaded, numbers unchanged.
+- **(3) Class-hole exact numbers.** `tests/acceptance.rs`
+  `class_hole_toggle_exact_numbers`: paint-only class ⇒ Δrestyles
+  1, Δlayout 0, Δframes 1; layout class ⇒ Δlayout 1; same classes
+  ⇒ `Clean`, all zero. This required two fixes: `bind_classes` no
+  longer marks layout-dirty unconditionally (the frame's category
+  diff owns it), and the class-hole restyle now marks paint dirty
+  per category so a paint-only toggle actually repaints (it
+  previously returned `Clean` — restyle consumed, nothing drawn).
+- **(4) Scaling 1k/10k/100k.** One text change: `nodes_visited`
+  stays 2 and reshapes/fragments stay exactly 1 per change at
+  every scale (structural guarantees hold). Wall-clock grows
+  LINEARLY with N — release: **0.52 ms @1k, 17.6 ms @10k,
+  248 ms @100k** per change. Cause: `PaintCache::paint` composes
+  the whole display list every frame (preorder walk + a glyph
+  `Vec` clone per text run). This is the known O(N) compose term:
+  fine at UI scale (≤1k nodes is sub-ms), a bottleneck only for
+  synthetic 100k trees. The cheap wins landed (fused frame()
+  preorder scans 3→1, reserved output, skipped no-op box keys);
+  an incremental display list (dirty-range recompose) is deferred
+  work, recorded in `deferred.md`, to revisit before the macro
+  generates large trees. The test asserts the structural numbers
+  hard and bounds the timing against the documented linear term.

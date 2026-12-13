@@ -244,3 +244,159 @@ fn benchmark_signal_to_display_list() {
     );
     eprintln!("M5 benchmark: set+frame (debug) = {per_iter_ms:.3} ms/iter over {iters}");
 }
+
+/// M5 follow-up 3 (reviewer): the class-hole acceptance case with
+/// exact numbers. Toggling ONE class on ONE node = exactly 1
+/// restyle and 1 frame; layout runs IFF the changed properties are
+/// layout-affecting. `.primary` is background-only (paint) =>
+/// zero layout passes. `.wide` changes width (layout) => 1 pass.
+#[test]
+fn class_hole_toggle_exact_numbers() {
+    let _guard = rs_reactive::install_runtime();
+    rs_reactive::set_defer_flush(false);
+    let css = "\
+.counter{display:flex;flex-direction:column;gap:8px;padding:16px;width:280px}\
+.btn{width:120px;height:36px;background:#4f46e5}\
+.primary{background:#22aa66}\
+.wide{width:200px}\
+";
+    let mut a = NodeArena::new();
+    let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
+    let btn = a.create(
+        NodeKind::element("button").with_classes(&["btn"]),
+        Some(root),
+    );
+    a.create(NodeKind::Text("Go".into()), Some(btn));
+    let (rules, w) = parse_stylesheet(css, "class-hole.css");
+    assert!(w.is_empty(), "{w:?}");
+    let mut pipe = Pipeline::new(a, rules);
+    let classes = rs_reactive::Signal::new(vec!["btn".to_string()]);
+    let _hole = pipe.bind_classes(btn, classes.clone());
+
+    let (outcome, _) = pipe.frame((280.0, 400.0));
+    assert_eq!(outcome, FrameOutcome::Drew);
+
+    // --- paint-only toggle: +primary (background) ---
+    let r0 = pipe.restyles;
+    let l0 = pipe.counters.layout_passes();
+    let f0 = pipe.counters.frames_drawn();
+    classes.set(vec!["btn".to_string(), "primary".to_string()]);
+    let (outcome, _) = pipe.frame((280.0, 400.0));
+    assert_eq!(outcome, FrameOutcome::Drew);
+    assert_eq!(pipe.restyles - r0, 1, "class hole = exactly one restyle");
+    assert_eq!(
+        pipe.counters.layout_passes() - l0,
+        0,
+        "background-only class change costs zero layout passes"
+    );
+    assert_eq!(pipe.counters.frames_drawn() - f0, 1, "one frame");
+
+    // --- layout toggle: +wide (width) ---
+    let r1 = pipe.restyles;
+    let l1 = pipe.counters.layout_passes();
+    let f1 = pipe.counters.frames_drawn();
+    classes.set(vec![
+        "btn".to_string(),
+        "primary".to_string(),
+        "wide".to_string(),
+    ]);
+    let (outcome, _) = pipe.frame((280.0, 400.0));
+    assert_eq!(outcome, FrameOutcome::Drew);
+    assert_eq!(pipe.restyles - r1, 1, "exactly one restyle again");
+    assert_eq!(
+        pipe.counters.layout_passes() - l1,
+        1,
+        "layout-affecting class change runs exactly one layout pass"
+    );
+    assert_eq!(pipe.counters.frames_drawn() - f1, 1);
+
+    // --- same classes again: zero of everything ---
+    let r2 = pipe.restyles;
+    classes.set(vec![
+        "btn".to_string(),
+        "primary".to_string(),
+        "wide".to_string(),
+    ]);
+    let (outcome, cmds) = pipe.frame((280.0, 400.0));
+    assert_eq!(
+        outcome,
+        FrameOutcome::Clean,
+        "unchanged classes draw nothing"
+    );
+    assert!(cmds.is_empty());
+    assert_eq!(pipe.restyles - r2, 0);
+}
+
+/// M5 follow-up 4 (reviewer): scaling of one text change at
+/// 1k / 10k / 100k nodes. Layout visits stay flat (changed path
+/// only — the structural assertion). Wall-clock is printed for the
+/// report; the only hard assert is the debug-generous bound the
+/// existing benchmark uses. Paint compose walks the tree (O(N)
+/// display-list emission), so frame cost grows linearly — measured
+/// and recorded in decisions.md; an incremental display list is
+/// deferred work, not silent.
+#[test]
+fn scaling_one_change_1k_10k_100k() {
+    let _guard = rs_reactive::install_runtime();
+    rs_reactive::set_defer_flush(false);
+    for n in [1_000usize, 10_000, 100_000] {
+        let mut a = NodeArena::new();
+        let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
+        let mut dynamic = root;
+        for i in 0..n {
+            let t = a.create(NodeKind::Text(format!("static {i}")), Some(root));
+            if i == n / 2 {
+                dynamic = t;
+            }
+        }
+        let (rules, w) = parse_stylesheet(CSS, "scaling.css");
+        assert!(w.is_empty(), "{w:?}");
+        let mut pipe = Pipeline::new(a, rules);
+        let sig = rs_reactive::Signal::new("hello".to_string());
+        let _hole = pipe.bind_text(dynamic, sig.clone());
+        let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
+        assert_eq!(outcome, FrameOutcome::Drew, "n={n} initial frame");
+        let shape0 = pipe.engine().shaping_runs();
+        let frag0 = pipe.paint_cache().fragments_rebuilt();
+
+        let reps = if n >= 100_000 { 3 } else { 20 };
+        let t0 = Instant::now();
+        for i in 0..reps {
+            sig.set(format!("world {i}"));
+            let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
+            assert_eq!(outcome, FrameOutcome::Drew, "n={n} rep {i}");
+        }
+        let per_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let visited = pipe.last_layout_visited;
+        let shaped = pipe.engine().shaping_runs() - shape0;
+        let frags = pipe.paint_cache().fragments_rebuilt() - frag0;
+        eprintln!(
+            "scaling n={n}: {per_ms:.3} ms/change (visited={visited}, \
+             reshapes/change={:.1}, fragments/change={:.1})",
+            shaped as f64 / reps as f64,
+            frags as f64 / reps as f64,
+        );
+        assert_eq!(
+            visited, 2,
+            "n={n}: layout still visits only the changed path"
+        );
+        assert_eq!(
+            shaped, reps as u64,
+            "n={n}: exactly one reshape per change at every scale"
+        );
+        assert_eq!(
+            frags, reps as u64,
+            "n={n}: exactly one fragment rebuilt per change"
+        );
+        // Generous fail-loud bound on the DOCUMENTED linear term
+        // (whole-tree display-list compose, see decisions.md):
+        // per_ms <= 0.01*N + slack. The structural counters above
+        // (visited/reshapes/fragments) are the hard guarantee; this
+        // only catches an accidental superlinear regression.
+        let bound = 0.01 * n as f64 + 50.0;
+        assert!(
+            per_ms < bound,
+            "n={n}: {per_ms:.3} ms/change (bound {bound})"
+        );
+    }
+}

@@ -145,6 +145,16 @@ pub struct ComputedStyle {
     pub line_height: f32,
     pub text_align: TextAlign,
     pub letter_spacing: f32,
+    /// `cursor` (M6). Inherited.
+    pub cursor: Cursor,
+    /// `pointer-events` (M6). Inherited.
+    pub pointer_events: PointerEvents,
+    /// `z-index` (M6): stacking order among siblings during hit
+    /// testing (and, later, paint). `auto` is represented as 0 for
+    /// sibling ordering — z-index only orders positioned elements in
+    /// CSS, but RuSS's flat painter has no stacking contexts yet, so
+    /// sibling order is (z_index, document order) until M7.
+    pub z_index: i32,
     /// `box-shadow` raw declaration text (parsed value type lands with
     /// shadow painting; kept so the cascade preserves it).
     pub box_shadow: Option<String>,
@@ -177,6 +187,29 @@ pub enum Overflow {
     Visible,
     Hidden,
     Scroll,
+}
+
+/// `cursor` (spec §10, M6): the mouse-cursor shape a node requests.
+/// Inherited in CSS (cursor is an inherited property), so the cascade
+/// copies it down like `color`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    NotAllowed,
+    // `auto` is not modelled yet: RuSS resolves it to `default` (or
+    // `text` over an input) at dispatch time (M6).
+}
+
+/// `pointer-events` (spec §10, M6): whether the node can be the
+/// target of pointer hit testing. Inherited in CSS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,6 +264,9 @@ impl Default for ComputedStyle {
             line_height: 1.2,
             text_align: TextAlign::Start,
             letter_spacing: 0.0,
+            cursor: Cursor::Default,
+            pointer_events: PointerEvents::Auto,
+            z_index: 0,
             box_shadow: None,
             opacity: 1.0,
             transform: None,
@@ -398,6 +434,27 @@ impl ComputedStyle {
                 }
             }
             "letter-spacing" => self.letter_spacing = parse_px_or_zero(v).unwrap_or(0.0),
+            "cursor" => {
+                self.cursor = match v {
+                    "pointer" => Cursor::Pointer,
+                    "text" => Cursor::Text,
+                    "not-allowed" => Cursor::NotAllowed,
+                    // `default`, `auto`, and every other keyword we do
+                    // not model yet resolve to Default at M6.
+                    _ => Cursor::Default,
+                }
+            }
+            "pointer-events" => {
+                self.pointer_events = match v {
+                    "none" => PointerEvents::None,
+                    _ => PointerEvents::Auto,
+                }
+            }
+            "z-index" => {
+                // `auto` → 0 (sibling ordering falls back to document
+                // order among equal z-indexes; see field docs).
+                self.z_index = v.parse::<i32>().unwrap_or(0);
+            }
             "opacity" => {
                 if let Ok(n) = v.parse::<f32>() {
                     self.opacity = n.clamp(0.0, 1.0);

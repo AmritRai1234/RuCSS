@@ -69,6 +69,19 @@ pub fn run_with_scene_wake<C: component::Component>(
     rs_platform::run_with_scene_wake(Named(inner), scene_fn, setup, on_wake);
 }
 
+/// M6 interactive session entry: like [`run_with_scene`], but the
+/// caller supplies a fully-built `Pipeline` (arena + holes +
+/// handlers) and the platform drives input, blink timing and the
+/// CSS cursor through the same dispatch the tests inject into.
+pub fn run_interactive<C: component::Component>(component: C, session: rs_platform::Session) {
+    struct Named<C>(C);
+    impl<C: component::Component> rs_platform::ComponentName for Named<C> {
+        const NAME: &'static str = C::NAME;
+    }
+    let Named(inner) = Named(component);
+    rs_platform::run_interactive(Named(inner), session);
+}
+
 pub fn run<C: component::Component>(component: C) {
     // Bridge to rs-platform without a cycle (rs-platform must not depend
     // on rs): wrap the user's component in a local newtype that carries

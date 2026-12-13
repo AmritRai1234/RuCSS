@@ -33,3 +33,7 @@ path = "rs_text.rs"
 [[example]]
 name = "rs-hot"
 path = "rs_hot.rs"
+
+[[example]]
+name = "rs-form"
+path = "rs_form.rs"

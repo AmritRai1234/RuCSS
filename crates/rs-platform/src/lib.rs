@@ -30,11 +30,18 @@
 
 use std::sync::{Arc, OnceLock};
 
+use std::time::{Duration, Instant};
+
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event::{ElementState, Ime, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::window::CursorIcon;
 use winit::window::{Window, WindowAttributes, WindowId};
+
+use rs_layout::input::{InputEvent, Key as RuKey, MouseButton as RuButton, physical_to_logical};
+use rs_layout::{FrameOutcome, Pipeline};
 
 use rs_render::{DrawCmd, Renderer};
 
@@ -92,6 +99,64 @@ struct App {
     /// on the loop thread and requests a redraw. Invoked from
     /// `user_event` only — never polled.
     on_wake: Option<WakeHandler>,
+    /// M6: interactive session (pipeline + input dispatch) when the
+    /// app runs through [`run_interactive`]. `None` for scene-fn apps.
+    session: Option<Session>,
+    /// M6: last-blink-tick instant + whether the loop timeout is armed.
+    last_blink: Instant,
+    blink_armed: bool,
+    /// Current winit modifiers (shift→selection extension).
+    modifiers: ModifiersState,
+}
+
+/// M6 interactive session: owns the frame pipeline (arena, Taffy,
+/// paint cache, input dispatcher). The platform feeds it
+/// winit-translated [`InputEvent`]s through the SAME dispatch path
+/// synthetic tests use, then presents the display list the pipeline
+/// returns. Deliberately NOT `Send`: winit handlers run on the loop
+/// thread and the pipeline's arena/handlers are thread-local-scoped
+/// by design (M5).
+pub struct Session {
+    pub pipeline: Pipeline,
+}
+
+impl Session {
+    pub fn new(pipeline: Pipeline) -> Self {
+        Self { pipeline }
+    }
+}
+
+/// Map a RuSS computed cursor to winit's icon.
+fn cursor_icon(c: rs_layout::CssCursor) -> CursorIcon {
+    match c {
+        rs_layout::CssCursor::Pointer => CursorIcon::Pointer,
+        rs_layout::CssCursor::Text => CursorIcon::Text,
+        rs_layout::CssCursor::NotAllowed => CursorIcon::NotAllowed,
+        rs_layout::CssCursor::Default => CursorIcon::Default,
+    }
+}
+
+/// Translate a winit logical key into RuSS's narrow key set.
+/// Unmapped keys return `None` (handlers still see them via the
+/// platform's keydown path only when mapped — M6 scope).
+fn translate_key(key: &WinitKey) -> Option<RuKey> {
+    Some(match key {
+        WinitKey::Named(NamedKey::Enter) => RuKey::Enter,
+        WinitKey::Named(NamedKey::Space) => RuKey::Space,
+        WinitKey::Named(NamedKey::Tab) => RuKey::Tab,
+        WinitKey::Named(NamedKey::Backspace) => RuKey::Backspace,
+        WinitKey::Named(NamedKey::Delete) => RuKey::Delete,
+        WinitKey::Named(NamedKey::ArrowLeft) => RuKey::ArrowLeft,
+        WinitKey::Named(NamedKey::ArrowRight) => RuKey::ArrowRight,
+        WinitKey::Named(NamedKey::ArrowUp) => RuKey::ArrowUp,
+        WinitKey::Named(NamedKey::ArrowDown) => RuKey::ArrowDown,
+        WinitKey::Named(NamedKey::Home) => RuKey::Home,
+        WinitKey::Named(NamedKey::End) => RuKey::End,
+        WinitKey::Named(NamedKey::Escape) => RuKey::Escape,
+        WinitKey::Named(NamedKey::Shift) => RuKey::Shift,
+        WinitKey::Character(text) => RuKey::Character(text.to_string()),
+        _ => return None,
+    })
 }
 
 impl App {
@@ -103,6 +168,10 @@ impl App {
             scene_fn,
             scale_factor: 1.0,
             on_wake,
+            session: None,
+            last_blink: Instant::now(),
+            blink_armed: false,
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -116,8 +185,66 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        if let Some(session) = self.session.as_mut() {
+            let (outcome, scene) = session.pipeline.frame((logical_w, logical_h));
+            if matches!(outcome, FrameOutcome::Drew) {
+                renderer.redraw(&scene, self.scale_factor as f32, CLEAR);
+            }
+            // CSS cursor (M6): hovered node's computed cursor.
+            let cursor = {
+                let pipe = &session.pipeline;
+                let a = pipe.arena_ref();
+                pipe.input.cursor_for_hover(&a, pipe.styles())
+            };
+            window.set_cursor(cursor_icon(cursor));
+            return;
+        }
         let scene = (self.scene_fn)(logical_w, logical_h, renderer.text_engine());
         renderer.redraw(&scene, self.scale_factor as f32, CLEAR);
+    }
+}
+
+impl App {
+    fn pointer_logical(&self, window: &Window) -> (f32, f32) {
+        let _ = window;
+        // MouseInput carries no position in winit; the last
+        // CursorMoved position is authoritative (dispatch recorded
+        // it). Fall back to (0,0) before any move.
+        self.session
+            .as_ref()
+            .and_then(|s| s.pipeline.input.pointer_position())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Feed one translated event into the session pipeline (same
+    /// dispatch path synthetic tests use) and arm/disarm the caret
+    /// blink timer to match focus. Never polls: the loop stays in
+    /// Wait except while a field is focused (WaitUntil next blink).
+    fn feed(&mut self, ev: InputEvent) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let _ = session.pipeline.dispatch(ev);
+        self.blink_armed = session.pipeline.input.blink_active();
+    }
+
+    fn maybe_blink(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.blink_armed {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        if self.last_blink.elapsed() >= Duration::from_millis(500) {
+            self.last_blink = Instant::now();
+            if let Some(session) = self.session.as_mut()
+                && session.pipeline.advance_clock(500)
+                && let Some(w) = self.window.clone()
+            {
+                w.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            self.last_blink + Duration::from_millis(500),
+        ));
     }
 }
 
@@ -172,6 +299,10 @@ impl ApplicationHandler<WakeEvent> for App {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.maybe_blink(event_loop);
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -200,6 +331,49 @@ impl ApplicationHandler<WakeEvent> for App {
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let sf = self.scale_factor;
+                let (x, y) = (
+                    physical_to_logical(position.x, sf),
+                    physical_to_logical(position.y, sf),
+                );
+                self.feed(InputEvent::PointerMove { x, y });
+                window.request_redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.feed(InputEvent::PointerLeave);
+                window.request_redraw();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = self.pointer_logical(&window);
+                let button = match button {
+                    winit::event::MouseButton::Left => RuButton::Left,
+                    winit::event::MouseButton::Middle => RuButton::Middle,
+                    _ => RuButton::Right,
+                };
+                let ev = match state {
+                    ElementState::Pressed => InputEvent::PointerPress { x, y, button },
+                    ElementState::Released => InputEvent::PointerRelease { x, y, button },
+                };
+                self.feed(ev);
+                window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && let Some(key) = translate_key(&event.logical_key)
+                {
+                    let shift = self.modifiers.contains(ModifiersState::SHIFT);
+                    self.feed(InputEvent::KeyDown { key, shift });
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                self.feed(InputEvent::TextInput(text));
+                window.request_redraw();
+            }
             _ => {}
         }
     }
@@ -261,6 +435,29 @@ pub fn run_with_scene_wake<C: ComponentName>(
         setup(&slot);
     }
     let mut app = App::with_wake(title, scene_fn, on_wake);
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("rs: event loop error: {e}");
+    }
+}
+
+/// Enter the event loop driving an interactive [`Session`]
+/// (M6): a real [`Pipeline`] with input dispatch, caret blink
+/// timer and CSS cursor application. Scene-fn apps use
+/// [`run_with_scene`]; interactive apps build a pipeline (tree +
+/// stylesheet + handlers) once and hand it here.
+pub fn run_interactive<C: ComponentName>(component: C, session: Session) {
+    let title = format!("RuSS — {}", C::NAME);
+    let _ = component;
+    let event_loop = match EventLoop::<WakeEvent>::with_user_event().build() {
+        Ok(el) => el,
+        Err(e) => {
+            eprintln!("rs: failed to create event loop: {e}");
+            return;
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::with_wake(title, Arc::new(|_, _, _| Vec::new()), None);
+    app.session = Some(session);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("rs: event loop error: {e}");
     }
