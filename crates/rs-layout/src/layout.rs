@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 
 use rs_style::computed::{
-    AlignItems as CssAlignItems, ComputedStyle, Display as CssDisplay,
-    FlexDirection as CssFlexDirection, JustifyContent as CssJustifyContent,
-    Overflow as CssOverflow, Position as CssPosition,
+    AlignContent as CssAlignContent, AlignItems as CssAlignItems, ComputedStyle,
+    Display as CssDisplay, FlexDirection as CssFlexDirection, FlexWrap as CssFlexWrap, GridTrack,
+    JustifyContent as CssJustifyContent, Overflow as CssOverflow, Position as CssPosition,
 };
 use rs_style::values::Length;
 use taffy::TaffyTree;
@@ -87,7 +87,11 @@ fn to_taffy_style(s: &ComputedStyle) -> Style {
     };
     let mut style = Style {
         display,
-        box_sizing: BoxSizing::BorderBox,
+        box_sizing: if s.box_sizing_content {
+            BoxSizing::ContentBox
+        } else {
+            BoxSizing::BorderBox
+        },
         flex_direction: match s.flex_direction {
             CssFlexDirection::Row => taffy::FlexDirection::Row,
             CssFlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
@@ -158,12 +162,88 @@ fn to_taffy_style(s: &ComputedStyle) -> Style {
         flex_grow: s.flex_grow,
         flex_shrink: s.flex_shrink,
         flex_basis: dim(s.flex_basis),
+        flex_wrap: match s.flex_wrap {
+            CssFlexWrap::NoWrap => taffy::FlexWrap::NoWrap,
+            CssFlexWrap::Wrap => taffy::FlexWrap::Wrap,
+            CssFlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+        },
+        align_content: match s.align_content {
+            CssAlignContent::Normal => taffy::AlignContent::NORMAL,
+            CssAlignContent::Stretch => taffy::AlignContent::STRETCH,
+            CssAlignContent::FlexStart => taffy::AlignContent::FLEX_START,
+            CssAlignContent::FlexEnd => taffy::AlignContent::FLEX_END,
+            CssAlignContent::Center => taffy::AlignContent::CENTER,
+            CssAlignContent::SpaceBetween => taffy::AlignContent::SPACE_BETWEEN,
+            CssAlignContent::SpaceAround => taffy::AlignContent::SPACE_AROUND,
+            CssAlignContent::SpaceEvenly => taffy::AlignContent::SPACE_EVENLY,
+            CssAlignContent::Baseline => taffy::AlignContent::NORMAL,
+        },
+        inset: TaffyRect {
+            top: len_pct_auto(s.inset[0]),
+            right: len_pct_auto(s.inset[1]),
+            bottom: len_pct_auto(s.inset[2]),
+            left: len_pct_auto(s.inset[3]),
+        },
+        grid_template_columns: s
+            .grid_template_columns
+            .iter()
+            .map(|t| taffy::GridTemplateComponent::Single(taffy_track(t)))
+            .collect(),
+        grid_template_rows: s
+            .grid_template_rows
+            .iter()
+            .map(|t| taffy::GridTemplateComponent::Single(taffy_track(t)))
+            .collect(),
         ..Default::default()
     };
     // CSS `margin: auto` centering in flex/block: Taffy handles
     // LengthPercentageAuto::Auto margins; nothing extra needed.
     let _ = &mut style;
     style
+}
+
+fn taffy_track(t: &GridTrack) -> taffy::TrackSizingFunction {
+    use taffy::prelude::{
+        FromFr, FromLength, FromPercent, TaffyAuto, TaffyMaxContent, TaffyMinContent,
+    };
+    match t {
+        GridTrack::Fixed(Length::Px(v)) => taffy::TrackSizingFunction::from_length(*v),
+        GridTrack::Fixed(Length::Percent(p)) => taffy::TrackSizingFunction::from_percent(p / 100.0),
+        GridTrack::Fixed(Length::Auto) => taffy::TrackSizingFunction::AUTO,
+        GridTrack::Fraction(f) => taffy::TrackSizingFunction::from_fr(*f),
+        GridTrack::Auto => taffy::TrackSizingFunction::AUTO,
+        GridTrack::MinContent => taffy::TrackSizingFunction::MIN_CONTENT,
+        GridTrack::MaxContent => taffy::TrackSizingFunction::MAX_CONTENT,
+        GridTrack::MinMax(lo, hi) => taffy::TrackSizingFunction {
+            min: min_track(lo),
+            max: max_track(hi),
+        },
+    }
+}
+
+fn min_track(t: &GridTrack) -> taffy::MinTrackSizingFunction {
+    use taffy::prelude::{FromLength, FromPercent, TaffyAuto, TaffyMinContent};
+    match t {
+        GridTrack::Fixed(Length::Px(v)) => taffy::MinTrackSizingFunction::from_length(*v),
+        GridTrack::Fixed(Length::Percent(p)) => {
+            taffy::MinTrackSizingFunction::from_percent(p / 100.0)
+        }
+        GridTrack::MinContent => taffy::MinTrackSizingFunction::MIN_CONTENT,
+        _ => taffy::MinTrackSizingFunction::AUTO,
+    }
+}
+
+fn max_track(t: &GridTrack) -> taffy::MaxTrackSizingFunction {
+    use taffy::prelude::{FromFr, FromLength, FromPercent, TaffyAuto, TaffyMaxContent};
+    match t {
+        GridTrack::Fixed(Length::Px(v)) => taffy::MaxTrackSizingFunction::from_length(*v),
+        GridTrack::Fixed(Length::Percent(p)) => {
+            taffy::MaxTrackSizingFunction::from_percent(p / 100.0)
+        }
+        GridTrack::Fraction(f) => taffy::MaxTrackSizingFunction::from_fr(*f),
+        GridTrack::MaxContent => taffy::MaxTrackSizingFunction::MAX_CONTENT,
+        _ => taffy::MaxTrackSizingFunction::AUTO,
+    }
 }
 
 /// Build a Taffy tree from the arena + computed styles and lay it
@@ -236,6 +316,35 @@ pub fn compute_layout(
                 root_size: available,
             };
         }
+    };
+    // Block roots get an anonymous canvas wrapper, mirroring how a
+    // browser lays the root element out inside <body>: Taffy treats
+    // the tree root as a BFC root with margin collapsing disabled at
+    // its edges, so without the wrapper a block root's last child's
+    // bottom margin (and its own top margin collapsing with its
+    // first child) could not collapse out of the root box the way
+    // Chromium collapses them through <body> (CSS2 §8.3.1). The
+    // canvas absorbs those escaped margins; the arena root's rect
+    // is unaffected except for now being CSS-correct. Non-block
+    // roots (flex/grid) have no margin collapsing to fix and are
+    // laid out directly as before. The wrapper is not in `map`, so
+    // it never appears in `rects`.
+    let taffy_root = if styles
+        .get(&root_id)
+        .is_none_or(|s| s.display == CssDisplay::Block)
+    {
+        match tree.new_with_children(
+            Style {
+                display: taffy::style::Display::Block,
+                ..Default::default()
+            },
+            &[taffy_root],
+        ) {
+            Ok(w) => w,
+            Err(_) => taffy_root,
+        }
+    } else {
+        taffy_root
     };
 
     let known = Size {

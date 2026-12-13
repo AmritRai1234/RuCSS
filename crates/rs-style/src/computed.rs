@@ -42,6 +42,40 @@ pub enum JustifyContent {
     Stretch,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlignContent {
+    #[default]
+    Normal,
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Baseline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlexWrap {
+    #[default]
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// One grid track size token from `grid-template-*` (m2.1 review
+/// item 1: basic grid must lay out, not just parse).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    Fixed(Length),
+    Fraction(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+    MinMax(Box<GridTrack>, Box<GridTrack>),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AlignItems {
     #[default]
@@ -86,6 +120,19 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Length,
+    /// `align-content` (multi-line flex cross-axis distribution;
+    /// m2.1 wrap case). Shares the `AlignItems` keyword set.
+    pub align_content: AlignContent,
+    /// `flex-wrap`.
+    pub flex_wrap: FlexWrap,
+    /// `inset` components TRBL (`top/right/bottom/left` write here).
+    /// Used by positioned (relative/absolute) boxes.
+    pub inset: [Length; 4],
+    /// Explicit `box-sizing` (default border-box, see decisions.md).
+    pub box_sizing_content: bool,
+    /// Parsed `grid-template-columns`/`-rows` track lists.
+    pub grid_template_columns: Vec<GridTrack>,
+    pub grid_template_rows: Vec<GridTrack>,
 
     // --- paint ---
     /// Background color, linear RGBA; alpha 0 = transparent/none.
@@ -169,6 +216,12 @@ impl Default for ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
+            align_content: AlignContent::Normal,
+            flex_wrap: FlexWrap::NoWrap,
+            inset: [Length::Auto; 4],
+            box_sizing_content: false,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
             background: [0.0, 0.0, 0.0, 0.0],
             color: srgb_black(),
             border_color: [0.0, 0.0, 0.0, 0.0],
@@ -396,6 +449,34 @@ impl ComputedStyle {
                     self.flex_basis = parse_length(b);
                 }
             }
+            "flex-wrap" => {
+                self.flex_wrap = match v {
+                    "wrap" => FlexWrap::Wrap,
+                    "wrap-reverse" => FlexWrap::WrapReverse,
+                    _ => FlexWrap::NoWrap,
+                }
+            }
+            "align-content" => {
+                self.align_content = match v {
+                    "stretch" => AlignContent::Stretch,
+                    "flex-start" | "start" => AlignContent::FlexStart,
+                    "flex-end" | "end" => AlignContent::FlexEnd,
+                    "center" => AlignContent::Center,
+                    "space-between" => AlignContent::SpaceBetween,
+                    "space-around" => AlignContent::SpaceAround,
+                    "space-evenly" => AlignContent::SpaceEvenly,
+                    "baseline" => AlignContent::Baseline,
+                    _ => AlignContent::Normal,
+                }
+            }
+            "box-sizing" => self.box_sizing_content = v == "content-box",
+            "inset" => self.inset = expand_clockwise(v),
+            "top" => self.inset[0] = parse_length(v),
+            "right" => self.inset[1] = parse_length(v),
+            "bottom" => self.inset[2] = parse_length(v),
+            "left" => self.inset[3] = parse_length(v),
+            "grid-template-columns" => self.grid_template_columns = parse_grid_tracks(v),
+            "grid-template-rows" => self.grid_template_rows = parse_grid_tracks(v),
             "box-shadow" => self.box_shadow = Some(v.to_string()),
             "transform" => self.transform = Some(v.to_string()),
             "scale" => self.scale = Some(v.to_string()),
@@ -448,6 +529,109 @@ pub fn parse_length(s: &str) -> Length {
         return Length::Px(px);
     }
     Length::Auto
+}
+
+/// Parse a `grid-template-*` track list (subset: lengths, percents,
+/// `<n>fr`, `auto`, `min-content`/`max-content`, `minmax(a, b)`;
+/// `repeat()` is expanded only for a literal count).
+pub fn parse_grid_tracks(v: &str) -> Vec<GridTrack> {
+    let mut out = Vec::new();
+    let mut rest = v.trim();
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("repeat(") {
+            match matching_paren(after) {
+                Some(end) => {
+                    let inner = &after[..end];
+                    if let Some((count, track)) = inner.split_once(',')
+                        && let Ok(n) = count.trim().parse::<usize>()
+                    {
+                        let one = parse_grid_tracks(track.trim());
+                        for t in one {
+                            out.extend(std::iter::repeat_n(t, n));
+                        }
+                    }
+                    rest = &after[end + 1..];
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if let Some(after) = rest.strip_prefix("minmax(") {
+            match matching_paren(after) {
+                Some(end) => {
+                    let inner = &after[..end];
+                    let parts: Vec<&str> = split_top_level(inner, ',').collect();
+                    if parts.len() == 2 {
+                        let lo = parse_one_track(parts[0]);
+                        let hi = parse_one_track(parts[1]);
+                        out.push(GridTrack::MinMax(Box::new(lo), Box::new(hi)));
+                    }
+                    rest = &after[end + 1..];
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let tok_end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        out.push(parse_one_track(&rest[..tok_end]));
+        rest = &rest[tok_end..];
+    }
+    out
+}
+
+fn parse_one_track(s: &str) -> GridTrack {
+    let s = s.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "auto" => GridTrack::Auto,
+        "min-content" => GridTrack::MinContent,
+        "max-content" => GridTrack::MaxContent,
+        _ => match s.strip_suffix("fr") {
+            Some(n) => GridTrack::Fraction(n.trim().parse().unwrap_or(1.0)),
+            None => GridTrack::Fixed(parse_length(&s)),
+        },
+    }
+}
+
+/// Index of the `)` matching an already-consumed `(` (callers strip the
+/// prefix `minmax(`/`repeat(`), so depth starts at 1.
+fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level(s: &str, sep: char) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if c == sep && depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts.into_iter()
 }
 
 /// Clockwise TRBL expansion of a 1–4 value box shorthand.
