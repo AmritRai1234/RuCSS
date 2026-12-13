@@ -125,3 +125,33 @@ examples, so reproducible builds beat library convention.
 - `lightningcss` is an alpha (`1.0.0-alpha` pin) — accepted; our usage
   is parse + owned rules + serialization, all stable surface. Revisit
   pin at M10.
+
+## m2.1 review fixes (2026-12-13)
+
+- **Selector-list specificity (the one required fix).** Parse now
+  splits every selector list into one rule per selector sharing the
+  source order, so a rule's specificity is its single (matching)
+  selector's. `.a, #b { color: red }` matched via `.a` no longer
+  borrows `#b`'s id specificity. Regression test in `cascade.rs`
+  covers both orders and the id-matched case.
+- **`box-sizing: border-box` is an intentional RuSS default** (not
+  an accident of the Taffy mapping): real CSS defaults to
+  `content-box`, but a UI toolkit's least-surprising default is that
+  `width` includes padding+border. The Chromium reference HTML sets
+  `* { box-sizing: border-box }` explicitly so comparisons are fair.
+- **Exact pins for pre-release deps**: `lightningcss = "=1.0.0-alpha.72"`,
+  `static-self = "=0.1.2"` — alpha APIs change between releases;
+  `Cargo.lock` is committed as the second line of defense.
+- **`disable_rounding` is a logical-space/test setting.** Taffy
+  rounding snaps in whatever units layout uses (logical px here),
+  which is wrong at 2x. Layout stays unrounded in logical px;
+  physical snapping happens where the scale factor is known —
+  M1's SDF rasterizes in physical space, M3 glyphs rasterize at
+  physical size. Re-check if any future path paints logical-space
+  bitmaps.
+- **Layout-pass counter added now** (`rs_render::instrumentation::layout_passes`),
+  ahead of the M5 persistent-Taffy-tree work, so M5 tests can assert
+  "one node changed ⇒ ≤1 pass over the affected subtree" rather
+  than retrofitting measurement.
+- Tags: `m1` added retroactively at `6562895`; every milestone now
+  has a rollback point.

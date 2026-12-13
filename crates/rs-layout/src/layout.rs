@@ -176,7 +176,14 @@ pub fn compute_layout(
     styles: &HashMap<NodeId, ComputedStyle>,
     available: (f32, f32),
 ) -> LayoutResult {
+    rs_render::instrumentation::inc_layout_pass();
     let mut tree: TaffyTree<()> = TaffyTree::new();
+    // Rounding is OFF here: layout works in logical px and Taffy
+    // rounds in its own units, which would snap to logical pixels —
+    // wrong on a 2x display. Production rounding happens at paint /
+    // upload time where the physical scale factor is known (M3:
+    // glyphs rasterize at physical size; M1's SDF already draws in
+    // physical space). Boundary tests tolerate sub-pixel fractions.
     tree.disable_rounding();
     let mut map: HashMap<NodeId, taffy::NodeId> = HashMap::new(); // arena -> taffy
 

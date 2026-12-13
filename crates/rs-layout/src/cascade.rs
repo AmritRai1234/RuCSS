@@ -134,15 +134,15 @@ fn inherit(parent: &ComputedStyle) -> ComputedStyle {
     s
 }
 
-/// Max specificity over a selector list (the specificity a matched
-/// rule contributes is that of its most specific *matching*
-/// selector; using the list max is the standard approximation when
-/// we don't track which selector matched — `parcel_selectors`
-/// exposes per-selector specificity and the list API loses the
-/// winner. For M2's selector subset (single-compound + combinators)
-/// the approximation only differs for `.a, #b {}` matched via `.a`,
-/// recorded in docs/deferred.md).
+/// Specificity of a (split) rule's selector. Since m2.1 every rule
+/// carries exactly one selector, so this is the specificity of the
+/// selector that actually matched — the pre-m2.1 list-max
+/// approximation (`.a, #b` lending `.a` id specificity) is gone.
 pub fn selector_list_specificity(list: &lightningcss::selector::SelectorList<'static>) -> u32 {
+    debug_assert!(
+        list.0.len() <= 1,
+        "selector lists must be split at parse time (m2.1)"
+    );
     list.0.iter().map(|s| s.specificity()).max().unwrap_or(0)
 }
 
@@ -327,5 +327,29 @@ mod tests {
         let s = style_of(&a, ".r { --gap: 8px; } .l { width: var(--gap); }", leaf);
         assert_eq!(s.width, rs_style::values::Length::Px(8.0));
         assert!(s.custom_properties.contains_key("--gap"));
+    }
+
+    #[test]
+    fn grouped_selector_uses_matching_selector_specificity() {
+        // m2.1 regression test (reviewer): `.a, #b` matched via `.a`
+        // carries CLASS specificity, so a later single-class rule
+        // wins on source order. The old list-max approximation gave
+        // the group id specificity and wrongly kept red.
+        let mut a = NodeArena::new();
+        let el = a.create(NodeKind::element("div").with_classes(&["a"]), None);
+        let s = style_of(&a, ".a, #b { width: 10px; } .a { width: 99px; }", el);
+        assert_eq!(s.width, rs_style::values::Length::Px(99.0));
+        // Reversed order: the later group rule (still class
+        // specificity via `.a`) wins the tie.
+        let s = style_of(&a, ".a { width: 99px; } .a, #b { width: 10px; }", el);
+        assert_eq!(s.width, rs_style::values::Length::Px(10.0));
+        // Matched via the id selector, id specificity applies and
+        // beats a later class rule.
+        let el2 = a.create(
+            NodeKind::element("div").with_id("b").with_classes(&["a"]),
+            Some(el),
+        );
+        let s = style_of(&a, ".a, #b { width: 10px; } .a { width: 99px; }", el2);
+        assert_eq!(s.width, rs_style::values::Length::Px(10.0));
     }
 }

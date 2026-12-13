@@ -27,12 +27,11 @@ here with the milestone that will revisit it.
 
 ## M2 approximations (recorded, not silent)
 
-- Selector-list specificity uses the **max over the list**, not the
-  matching selector's specificity (parcel_selectors'
-  `matches_selector_list` returns only a bool). Differs only for
-  grouped selectors like `.a, #b { }` matched via `.a`. Revisit when
-  M6 needs precise `:hover` restyle; fix is tracking the winning
-  selector during matching.
+- ~~Selector-list specificity used the max over the list.~~ **Fixed
+  at m2.1** (reviewer): parse splits every selector list into one
+  rule per selector, so each rule's specificity is exactly the
+  matching selector's. Regression test:
+  `grouped_selector_uses_matching_selector_specificity`.
 - `@media`/`@supports`/`@layer` rule bodies are skipped at M2
   (parser accepts and ignores them); nested style rules flatten one
   level only.
@@ -40,7 +39,10 @@ here with the milestone that will revisit it.
   `DrawCmd::RoundedRect` grows per-corner radii when the shader does.
 - Taffy tree is rebuilt per `compute_layout` call at M2; the
   persistent tree + `mark_dirty` incremental path lands with M5/M6
-  dirty propagation.
+  dirty propagation. **Deadline (m2.1 review): fixed by M5 at the
+  latest** — it contradicts the "only dirty nodes recompute" promise.
+  The `layout_passes()` instrumentation counter (m2.1) exists so
+  M5 tests can prove a single-node change skips the rest.
 - `transition`, `transform`/`scale`, `box-shadow` are carried raw in
   `ComputedStyle` and not yet painted/animated (M7). Grid *placement*
   properties map to Taffy defaults; explicit grid tracks arrive with

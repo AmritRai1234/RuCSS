@@ -143,10 +143,12 @@ impl std::fmt::Display for CssWarning {
     }
 }
 
-/// One parsed style rule: selectors (lightningcss form, for
-/// `parcel_selectors` matching) + flattened declarations in source
-/// order. `order` is the global source position used for cascade
-/// ties (later wins at equal specificity).
+/// One parsed style rule: **one** selector (selector lists are
+/// split at parse time, m2.1 — see `push_style_rule`) in
+/// lightningcss form for `parcel_selectors` matching, plus flattened
+/// declarations in source order. `order` is the source position of
+/// the originating rule, used for cascade ties (later wins at equal
+/// specificity); split siblings share it.
 #[derive(Clone, Debug)]
 pub struct StyleRuleOwned {
     pub selectors: lightningcss::selector::SelectorList<'static>,
@@ -280,13 +282,34 @@ fn push_style_rule(
         warnings,
         &mut declarations,
     );
+    // Split the selector LIST into one rule per selector (reviewer
+    // fix, m2.1): cascade specificity is per *matching* selector, so
+    // `.a, #b { ... }` must not lend `.a` the id specificity of `#b`.
+    // All splits share the source order below; within one declaration
+    // block the order is identical, so splits never tie-break against
+    // each other — only against other rules, where source order is
+    // exactly what CSS specifies.
     let order = rules.len() as u32;
-    rules.push(StyleRuleOwned {
-        selectors: style.selectors.clone(),
-        declarations,
-        order,
-        line,
-    });
+    if style.selectors.0.is_empty() {
+        rules.push(StyleRuleOwned {
+            selectors: style.selectors.clone(),
+            declarations,
+            order,
+            line,
+        });
+    } else {
+        for selector in style.selectors.0.iter() {
+            let mut single = style.selectors.clone();
+            single.0.clear();
+            single.0.push(selector.clone());
+            rules.push(StyleRuleOwned {
+                selectors: single,
+                declarations: declarations.clone(),
+                order,
+                line,
+            });
+        }
+    }
     // Nested rules (CSS nesting): treat as following rules at M2 by
     // flattening one level; full nesting semantics land with M8's
     // scoped styles.
