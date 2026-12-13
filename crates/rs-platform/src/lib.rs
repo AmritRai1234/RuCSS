@@ -271,3 +271,29 @@ pub fn run_with_scene_wake<C: ComponentName>(
 pub fn run<C: ComponentName>(component: C) {
     run_with_scene(component, Arc::new(|_, _, _| Vec::new()));
 }
+
+/// Bridge the reactive runtime's deferred-flush wake to the winit
+/// event loop (spec §6/§11, M5): signal writes that need a frame
+/// fire the callback at most once per flush cycle; the callback
+/// posts a [`WakeEvent`] through the loop proxy, so the loop stays
+/// in `ControlFlow::Wait` (idle = 0% CPU) and no write ever wakes a
+/// clean graph. Call with the `WakeSlot` captured in `WakeSetup`:
+///
+/// ```ignore
+/// let slot = setup_slot.clone();
+/// rs_reactive::set_wake(Some(std::rc::Rc::new(move || {
+///     if let Some(send) = slot.get() { send(); }
+/// })));
+/// ```
+///
+/// The stored send closure itself is the platform's
+/// `EventLoopProxy<WakeEvent>` sender installed by
+/// [`run_with_scene_wake`]; nothing here spawns threads or polls.
+pub fn bind_reactive_wake(slot: &WakeSlot) {
+    let slot = slot.clone();
+    rs_reactive::set_wake(Some(std::rc::Rc::new(move || {
+        if let Some(send) = slot.get() {
+            send();
+        }
+    })));
+}

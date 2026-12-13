@@ -10,7 +10,7 @@
 //! Frame legality (spec §6): a frame is drawn only when the scene is
 //! dirty. `redraw` with an unchanged scene is a no-op — that is what
 //! keeps idle CPU at 0% and what the idle test below asserts via
-//! `instrumentation::frames_drawn()`.
+//! `Renderer::counters()`.
 
 pub mod display_list;
 pub mod headless;
@@ -69,6 +69,8 @@ pub struct Renderer {
     vertex_cache: Vec<display_list::Vertex>,
     /// Scale the vertex cache was compiled at.
     vertex_scale: f32,
+    /// Per-instance instrumentation (M5): frames/rebuilds live here.
+    counters: instrumentation::Counters,
 }
 
 impl Renderer {
@@ -114,6 +116,7 @@ impl Renderer {
             scene_cache: None,
             vertex_cache: Vec::new(),
             vertex_scale: 1.0,
+            counters: instrumentation::Counters::new(),
         })
     }
 
@@ -156,6 +159,11 @@ impl Renderer {
     /// The text engine (shaping cache + bundled Inter). The platform
     /// layer uses this so layout, paint and rasterization share ONE
     /// shaping cache — the M3 narrow-invalidation guarantee.
+    /// This renderer's instrumentation counters.
+    pub fn counters(&self) -> &instrumentation::Counters {
+        &self.counters
+    }
+
     pub fn text_engine(&mut self) -> &mut text::TextEngine {
         &mut self.text_engine
     }
@@ -173,7 +181,7 @@ impl Renderer {
             return false;
         }
         if scene_changed {
-            instrumentation::inc_rebuilds();
+            self.counters.inc_rebuilds();
             self.scene_cache = Some(scene.to_vec());
         }
         // Recompile BOTH caches whenever the scene or the scale changed.
@@ -269,7 +277,7 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
         frame.present();
-        instrumentation::inc_frames();
+        self.counters.inc_frames();
         true
     }
 }
@@ -316,10 +324,24 @@ mod tests {
     }
 
     #[test]
-    fn counters_are_readable() {
-        // Counters are process-global and other tests run in the same
-        // binary, so only assert they are readable (no exact values).
-        let _ = instrumentation::frames_drawn();
-        let _ = instrumentation::display_list_rebuilds();
+    fn counters_are_per_instance_and_exact() {
+        // M5: counters are per-instance — a fresh Counters reads
+        // exact values with no other test able to perturb it.
+        let mut c = instrumentation::Counters::new();
+        assert_eq!(c.frames_drawn(), 0);
+        assert_eq!(c.display_list_rebuilds(), 0);
+        assert_eq!(c.layout_passes(), 0);
+        c.inc_frames();
+        c.inc_frames();
+        c.inc_rebuilds();
+        c.inc_layout_pass();
+        assert_eq!(
+            (
+                c.frames_drawn(),
+                c.display_list_rebuilds(),
+                c.layout_passes()
+            ),
+            (2, 1, 1)
+        );
     }
 }

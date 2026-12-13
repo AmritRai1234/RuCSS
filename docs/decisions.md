@@ -412,6 +412,14 @@ was the cause:
 Spec §6. This note fixes the decisions the M5 acceptance tests
 depend on; implementation follows it.
 
+- **Counters vs the thread-local runtime** (review amendment):
+  app counters (frames/rebuilds/layout-passes) live on the
+  `Renderer`/`Counters` instance the test drove — never on the
+  runtime — while reactive state lives in the thread-local.
+  Each test thread gets a fresh thread-local runtime
+  automatically, and a dedicated test runs work on two threads
+  and asserts neither sees the other's signal writes, effect
+  runs or counters.
 - **Storage: one thread-local runtime.** `Signal<T>`/`Memo<T>` are
   `Copy` handles (arena index + generation, `PhantomData<fn() -> T>`)
   into a single-threaded `Runtime` held in a `thread_local!`.
@@ -427,16 +435,22 @@ depend on; implementation follows it.
   (tests use one runtime per test; `Drop` restores the previous
   one, so nested runtimes are safe). No global statics beyond the
   thread-local slot itself.
-- **Push-dirty / pull-clean (glitch-free).** Signals are sources.
-  Memos and effects are computations with a state
-  (`Clean`/`Check`/`Dirty`). A signal write **pushes** `Dirty`
-  through memos to effects and marks effects stale; memos
-  recompute **lazily on read** (pull), verifying `Check` nodes
-  against their dependencies' versions first. A diamond
-  (a → b,c → d) therefore runs each node once and never observes
-  a half-updated graph. Equality short-circuits at both levels:
-  an equal signal write notifies nobody; a memo recomputing to an
-  equal value does not push past itself (its version stays put).
+- **Push-dirty / pull-clean (glitch-free), three states**
+  (review amendment — a single dirty flag is not enough):
+  `Clean`/`Check`/`Dirty`. A signal write **pushes** `Dirty`
+  ONLY to its direct dependents (memos/effects that read it) and
+  `Check` to everything transitively downstream. On read, a
+  `Check` computation first verifies its sources: it settles each
+  memo source (recursively) and compares that source's version
+  against the version recorded when this computation last ran;
+  it recomputes ONLY if a source's version actually moved.
+  `Dirty` recomputes unconditionally. This is what makes
+  "memo recomputes to an equal value → dependents don't run"
+  correct (the memo's version stays put on equal results, so
+  downstream `Check` verifies clean) and what makes the diamond
+  (a → b,c → d) run each node exactly once with no glitches.
+  Equality short-circuits at both levels: an equal signal write
+  notifies nobody.
 - **Dynamic dependencies.** Every computation run clears and
   re-tracks its source list; subscriptions are rebuilt from what
   the run actually read. An `if` that stops reading a signal
@@ -446,6 +460,13 @@ depend on; implementation follows it.
   Dropping a scope recursively disposes its effects/memos and
   unsubscribes them from every source. The runtime counts live
   subscriptions so tests can assert zero leaks.
+- **Write-in-flush / read-after-write** (review amendment):
+  effects may write signals; those writes are processed within
+  the same flush (bounded by the 100-iteration cap). A memo read
+  immediately after a write — e.g. inside an event handler,
+  before effects flush — returns the *fresh* value: memos pull
+  (settle `Check`/`Dirty`) on every read regardless of flush
+  state; only effects are deferred to frame time.
 - **Frame coalescing.** Writes never run effects synchronously
   outside `batch`; they mark effects stale and schedule a flush.
   The flush runs at frame time (`Runtime::flush` from the draw
@@ -459,11 +480,15 @@ depend on; implementation follows it.
   equality check); a write cycle that does not converge trips a
   flush-iteration cap (100) and panics with a named message
   instead of looping forever — detected, reported, never hung.
-  Panics inside an effect/memo are caught (`catch_unwind`):
-  the computation is disposed, the error is recorded on the
-  runtime (`runtime.panics()`), and the runtime stays usable —
-  a panicking effect can neither poison the graph nor wedge
-  the flush loop. `peek()`/`untracked()` read without subscribing.
+  Panics are caught with `catch_unwind`. **Config check
+  (review amendment): the workspace sets no `panic` profile in
+  any `Cargo.toml`, so the default `panic = "unwind"` applies in
+  both dev and release and `catch_unwind` works.** After a
+  caught panic the effect is marked *failed* (not disposed): it
+  is not re-run until one of its inputs actually changes, so a
+  permanently-panicking effect cannot loop the flush; the error
+  is recorded on the runtime (`runtime.panics()`), and the
+  runtime stays usable. `peek()`/`untracked()` read without subscribing.
 - **Frame wake-up.** The runtime carries an optional redraw
   callback (installed by the platform layer through the existing
   `WakeSlot`/proxy seam, M4). A write that actually changes a
@@ -480,7 +505,20 @@ depend on; implementation follows it.
   `reparent` (with generation bumps) and the layout tree mirrors
   them. `compute_layout` (rebuild-per-call) stays as the
   reference implementation the Chromium suite validates; the
-  persistent path must produce identical rects.
+  persistent path must produce identical rects. **Differential
+  test (review amendment, riskiest part):** a seeded random
+  mutation sequence (insert/remove/restyle/text change, a few
+  hundred steps) is applied to the persistent tree, and after
+  EVERY step its rects are compared against a fresh rebuild —
+  any divergence fails the test immediately.
+- **Paint fragments are LOCAL** (review amendment): per-node
+  fragments store commands in node-local coordinates; the node's
+  position is applied at composition time. Moving a parent then
+  costs zero fragment rebuilds for descendants — absolute
+  fragments would invalidate every descendant cache and break
+  the "only the affected node" promise. The same rule is the
+  plan for scroll offsets and transforms (M6/M7): keep them out
+  of the fragment, apply at composition.
 - **Incremental paint.** The silent cost found while designing:
   `paint_snapshot` re-shapes every text node on every call (the
   M3 cache hides the shaping *runs*, but untouched nodes were
@@ -503,3 +541,110 @@ depend on; implementation follows it.
   runtime-driven changes (state, hover) may animate. M5's
   restyle keeps this representable: `apply_styles_with_stats`
   already classifies per node; M7 consumes the flag.
+
+## M5 — implemented (reactive core + pipeline)
+
+The design note above was implemented as written, with these
+recorded resolutions:
+
+- **Three-phase borrow-free drivers (the core architectural
+  lesson).** The first implementation held `RefMut<Runtime>`
+  across user closures and deadlocked on re-entrant
+  `Signal::get`/`Memo::get` (15/17 tests: "RefCell already
+  borrowed"). The final shape keeps *no* runtime borrow across
+  user code: closures are taken out of their slots (running guard
+  marks them), run borrow-free under a separate `TRACK`
+  thread-local, then put back and committed under a short borrow.
+  Free drivers (`run_memo_free`, `verify_check_free_fn`,
+  `execute_effect_free_fn`, `flush_free`…) do only short-borrow
+  work. This is the single most important structural decision in
+  the crate — any future refactor must preserve it.
+- **Memo equality short-circuit.** `Memo::new` installs derived
+  `PartialEq` as the default equality; an equal recomputation
+  does not bump the memo's version, so `Check` dependents verify
+  "unchanged" and never run (the diamond/memo-equal tests).
+  `Memo::new_with` overrides. A `settled_equal` shortcut flag was
+  tried and *removed as unsound* (it skips verification when a
+  later source changed).
+- **Panics.** Workspace default is unwind (no `panic=abort`
+  profile — verified). Caught effect panics mark the effect
+  `failed`; it does not re-run until a source changes value.
+  Caught memo panics keep the previous value; a never-computed
+  memo panics on `get` with a message pointing at `panics()`.
+- **Effects writing signals** run in the same flush, bounded by
+  `MAX_FLUSH_ITERATIONS = 100` with a clear panic message; the
+  two-effect bounce test triggers it from outside. Reading a memo
+  right after writing its source in a handler returns the fresh
+  value (pull-settle), even though effects flush later.
+- **Slot generations (fixed at closeout).** Handles are
+  index+generation, but reuse originally always wrote generation
+  1 — a disposed comp's handle could alias a new occupant of the
+  same slot. Fixed: dead slots remember their generation; the
+  next occupant gets gen+1. Regression test
+  `stale_comp_handle_never_aliases_reused_slot` (disposed-handle
+  `peek` panics before *and* after reuse). Scopes still never
+  reuse (append-only) but carry the generation for symmetry.
+- **Counters are per-instance everywhere** (reviewer item):
+  `rs_render::instrumentation::Counters` (frames/rebuilds/layout
+  passes) owned by `Renderer` and threaded by value; shaping
+  counter on `TextEngine`; reactive stats per thread-runtime.
+  The M4 `hot_reload.rs` test Mutex is gone; tests run parallel.
+- **Counters vs the thread-local runtime** (reviewer tension):
+  tests read `stats()` for the runtime they installed on their
+  own thread (`RuntimeGuard`); the two-thread test proves
+  disjoint numbers. Frame/layout/paint counters are *not* in the
+  runtime — they live on `Pipeline`/`Renderer` values.
+- **Persistent Taffy tree (`tree.rs`).** `LayoutTree` mirrors the
+  arena in a long-lived `TaffyTree`: `sync_structure` patches
+  (remove vanished incl. display:none, attach new subtrees
+  whole, fix child order) with teardown+rebuild only on root
+  change / canvas flip; `set_style`/`mark_dirty` patch single
+  nodes. `dirty_path_len` snapshots visited = dirty ∪ ancestors
+  before compute. One real semantic decision surfaced by the
+  fuzz: **a `display:none` root now lays out to nothing** (empty
+  rects, root_size (0,0)) in *both* paths — the rebuild path was
+  changed to match (its old "root kept with zero rect, children
+  laid out" behavior was the arbitrary one).
+- **Differential fuzz:** 300 seeded steps (insert/remove/
+  reparent/restyle/text) comparing persistent vs rebuild after
+  every step — caught the display:none-root divergence at step
+  27 on its first run. `compute_layout` stays as the permanent
+  reference.
+- **Paint fragments are LOCAL** (`paint.rs::PaintCache`): node-
+  local fragments keyed by content+style+size (never position);
+  composition translates. Text fragments compare a *cheap key*
+  (text/style/align/width/color/insets) before shaping — this
+  matters: a 999-text tree thrashes the bounded 512-entry engine
+  LRU to 0% hits if every frame shapes every node, so "unchanged
+  node isn't reshaped" is structural (cheap-key + tree measure
+  memo), not an LRU accident. Cache output is unit-tested equal
+  to `paint_snapshot`.
+- **Measure memo** (`tree.rs`): last (text, style, align, width
+  bits) → size per node; Taffy's measure closure consults it
+  before the engine. Pruned on dead ids in `sync_structure`.
+- **Pipeline (`pipeline.rs`):** owns tree+cache+styles+engine;
+  `bind_text`/`bind_classes` hole effects write the arena and
+  mark dirty flags; `frame()` flushes effects, restyles iff
+  class holes asked, layouts iff dirty, composes paint, counts a
+  frame iff anything ran. `Clean` = zero counters moved. Hole
+  effects are in `rs-layout` (it now depends on `rs-reactive`):
+  the arena is the thing they write, so the binding belongs next
+  to it; `rs` re-exports keep the public surface unchanged.
+- **Wake bridge:** `rs_platform::bind_reactive_wake(&WakeSlot)`
+  installs the reactive wake callback posting `WakeEvent`s — the
+  loop stays in `ControlFlow::Wait`; verified by the reactive
+  deferred-mode tests (wake once per cycle, clean graph silent).
+- **Acceptance (exact numbers, `tests/acceptance.rs`):** one
+  write ⇒ Δsignal_writes 1, Δeffect_runs 1, Δshaping_runs 1,
+  Δrestyles 0 (text change), Δlayout_passes 1 with
+  `nodes_visited == 2` (text+root), Δfragments_rebuilt 1,
+  Δframes 1, Δrebuilds 1. Same-value write ⇒ all zero, frame
+  `Clean`. 1000-node tree: one text change ⇒ visited 2,
+  fragments 1, reshapes 1 (the other 998 untouched). Benchmark
+  set+frame: **0.008 ms/iter release** (0.19 ms debug) over 200
+  iterations vs the <1 ms budget.
+- **Known wart (documented, accepted):** the reactive wake
+  callback fires under a short runtime borrow (`schedule_free`);
+  the platform callback only enqueues a proxy send and never
+  touches reactive state, so this is safe by construction. A
+  `display:none` root's subtree vanishing is by design (above).

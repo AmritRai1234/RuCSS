@@ -8,7 +8,11 @@ python3 - "$CHROME" <<'PY'
 import json, re, subprocess, sys, pathlib
 chrome = sys.argv[1]
 cases = {}
+# word-widths.html is NOT a rect fixture (word -> px table for the
+# word_widths test): skip it or it lands in expected.json as a bogus case.
 for html in sorted(pathlib.Path(".").glob("*.html")):
+    if html.name == "word-widths.html":
+        continue
     name = html.stem
     dom = subprocess.run([chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
                           "--allow-file-access-from-files",

@@ -10,5 +10,6 @@ workspace = true
 
 [dependencies]
 rs-render.workspace = true
+rs-reactive.workspace = true
 winit.workspace = true
 wgpu.workspace = true

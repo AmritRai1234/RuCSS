@@ -285,6 +285,118 @@ impl NodeArena {
         }
     }
 
+    /// True if `ancestor` is `id` itself or one of its ancestors
+    /// (used to reject cyclic reparents).
+    pub fn is_ancestor_of(&self, ancestor: NodeId, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return true;
+            }
+            cur = self.get(c).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// Insert a new node at `position` in `parent`'s child list
+    /// (clamped to the end). `parent == None` makes it the root when
+    /// no root exists. Returns the stable id.
+    pub fn insert_child(
+        &mut self,
+        kind: NodeKind,
+        parent: Option<NodeId>,
+        position: usize,
+    ) -> NodeId {
+        let index = self.nodes.len() as u32;
+        let generation = 0u32;
+        self.nodes.push(Some(Node::new(kind)));
+        self.generations.push(generation);
+        let id = NodeId::new(index, generation);
+        if let Some(p) = parent {
+            if let Some(Some(parent_node)) = self.nodes.get_mut(p.index as usize) {
+                let pos = position.min(parent_node.children.len());
+                parent_node.children.insert(pos, id);
+            }
+        } else if self.root.is_none() {
+            self.root = Some(id);
+        }
+        if let Some(Some(node)) = self.nodes.get_mut(index as usize) {
+            node.parent = parent;
+        }
+        id
+    }
+
+    /// Move `id` (with its subtree) under `new_parent` at `position`.
+    /// No-op (returns false) if the move would create a cycle, if
+    /// `id` is the root (the root has no parent to leave), or if
+    /// either id is stale. Ids are stable across the move.
+    pub fn reparent(&mut self, id: NodeId, new_parent: NodeId, position: usize) -> bool {
+        if self.get(id).is_none() || self.get(new_parent).is_none() {
+            return false;
+        }
+        if self.is_ancestor_of(id, new_parent) {
+            return false; // would create a cycle
+        }
+        if self.root == Some(id) {
+            return false; // root stays root
+        }
+        // Detach from old parent.
+        if let Some(old) = self.get(id).and_then(|n| n.parent)
+            && let Some(on) = self.get_mut(old)
+        {
+            on.children.retain(|c| *c != id);
+        }
+        // Attach to new parent.
+        if let Some(np) = self.get_mut(new_parent) {
+            let pos = position.min(np.children.len());
+            np.children.insert(pos, id);
+        }
+        if let Some(n) = self.get_mut(id) {
+            n.parent = Some(new_parent);
+        }
+        true
+    }
+
+    /// Replace a text node's content. Returns false if the node is
+    /// not a live text node or the content is unchanged.
+    pub fn set_text(&mut self, id: NodeId, text: impl Into<String>) -> bool {
+        let text = text.into();
+        match self.get_mut(id) {
+            Some(node) => match &mut node.kind {
+                NodeKind::Text(cur) => {
+                    if *cur == text {
+                        false
+                    } else {
+                        *cur = text;
+                        true
+                    }
+                }
+                NodeKind::Element { .. } => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Replace an element's class list. Returns false if stale or
+    /// unchanged.
+    pub fn set_classes(&mut self, id: NodeId, classes: &[&str]) -> bool {
+        match self.get_mut(id) {
+            Some(node) => match &mut node.kind {
+                NodeKind::Element { classes: cur, .. } => {
+                    let new: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
+                    if *cur == new {
+                        false
+                    } else {
+                        *cur = new;
+                        true
+                    }
+                }
+                NodeKind::Text(_) => false,
+            },
+            None => false,
+        }
+    }
+
     /// Detach `id` from its parent and invalidate its id by bumping the
     /// generation. Children are detached with it (orphaned ids resolve
     /// to `None` through their own generation bump when removed).

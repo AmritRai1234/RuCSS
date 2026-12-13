@@ -50,7 +50,15 @@ per-instance shaping counter, offscreen pixel-test harness, line-break
 diagnosis in `decisions.md`) and M4 (CSS hot reload: directory watcher
 + debounce, event-loop wake with no polling, diff restyle — color edits
 are paint-only with zero layout passes — two-level errors with an
-overlay, `notify` behind the `hot-reload` feature)**; the `component!`
+overlay, `notify` behind the `hot-reload` feature), M4.1 (pixel-probe
+suite incl. software-adapter run, CI workflow), M4.2 (text-width
+"bias" traced to the Chromium harness measuring fallback fonts —
+fixed and retracted), and M5 (reactive core: thread-local
+Signal/Memo/Effect with glitch-free Clean/Check/Dirty marking,
+persistent Taffy tree differentially fuzzed against the rebuild
+reference, local-coordinate paint fragments, and a frame pipeline
+whose counters prove one write = one reshape/restyle/layout-path/
+fragment/frame)**; the `component!`
 macro above is still a stub — real expansion lands at M8. M2 parses
 real CSS with lightningcss (error
 recovery: unknown properties warn with file/line and styling
@@ -60,15 +68,20 @@ Taffy — verified numerically against a Chromium
 `getBoundingClientRect()` reference (19 cases in `tests-references/`)
 in tests, not by screenshot. M3 shapes text through Taffy's measure
 function with a per-constraint cache (counter-proven narrow
-invalidation) and rasterizes glyphs at physical pixel size.
+invalidation) and rasterizes glyphs at physical pixel size. M5's
+pipeline (`crates/rs-layout/src/pipeline.rs`) wires signals to
+text/class holes: an equal write changes nothing, and a changing
+write reshapes/rebuilds only its own node — proven by exact-count
+acceptance tests (990+ static nodes untouched) and a
+signal→display-list benchmark.
 
 | Crate | Role | Milestone |
 |---|---|---|
 | `rs` | Public crate, prelude + re-exports | M0 |
 | `rs-macro` | `component!` proc-macro | stub → M8/M9 |
-| `rs-reactive` | Signals, memos, effects | M5 |
+| `rs-reactive` | Signals, memos, effects (thread-local runtime) | M5 |
 | `rs-style` | CSS parse, selector match, computed style | M2 |
-| `rs-layout` | Taffy integration, dirty tracking | M2 |
+| `rs-layout` | Taffy integration: persistent tree, paint cache, dirty pipeline | M2→M5 |
 | `rs-render` | Display list, wgpu renderer, text | M0 clear → M1+ |
 | `rs-platform` | winit window, input, event loop | M0 |
 | `rs-dev` | Hot-reload watcher (dev feature only) | M4/M9 |

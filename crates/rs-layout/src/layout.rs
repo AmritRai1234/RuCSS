@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use rs_render::instrumentation::Counters;
 use rs_style::computed::{
     AlignContent as CssAlignContent, AlignItems as CssAlignItems, ComputedStyle,
     Display as CssDisplay, FlexDirection as CssFlexDirection, FlexWrap as CssFlexWrap, GridTrack,
@@ -29,10 +30,10 @@ use crate::node::{NodeArena, NodeId, NodeKind};
 // rs-layout do not need a direct rs-render dep just to build a scene.
 pub use rs_render::text::TextEngine as LayoutTextEngine;
 
-/// Overall layout result: absolute rect per laid-out node plus the
-/// Taffy tree (kept so incremental relayout can `mark_dirty` instead
-/// of rebuilding — M5/M6 territory; M2 builds fresh each call but
-/// exercises the dirty path for changed styles).
+/// Overall layout result (rebuild path): absolute rect per laid-out
+/// node. `compute_layout` builds a fresh Taffy tree per call and is
+/// kept as the *reference* implementation — `tree::LayoutTree` is
+/// the persistent path, differentially fuzzed against this one.
 pub struct LayoutResult {
     pub rects: HashMap<NodeId, Rect>,
     pub root_size: (f32, f32),
@@ -84,7 +85,7 @@ fn trbl_auto(values: [Length; 4]) -> TaffyRect<LengthPercentageAuto> {
 /// border-box sizing (the M2 browser reference uses
 /// `box-sizing: border-box`, and it is the least surprising default
 /// for a UI toolkit: width includes padding/border).
-fn to_taffy_style(s: &ComputedStyle) -> Style {
+pub(crate) fn to_taffy_style(s: &ComputedStyle) -> Style {
     let display = match s.display {
         CssDisplay::Flex => taffy::style::Display::Flex,
         CssDisplay::Grid => taffy::style::Display::Grid,
@@ -286,7 +287,22 @@ pub fn compute_layout(
     engine: &mut TextEngine,
     available: (f32, f32),
 ) -> LayoutResult {
-    rs_render::instrumentation::inc_layout_pass();
+    compute_layout_counted(arena, styles, engine, available, &mut Counters::new())
+}
+
+/// [`compute_layout`] with an explicit per-instance counter (M5):
+/// increments `counters.layout_passes` once per call, along the
+/// same always-on instrumentation path as before — but the
+/// counter now belongs to the caller, so tests assert absolute
+/// numbers in parallel instead of deltas against a global.
+pub fn compute_layout_counted(
+    arena: &NodeArena,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    engine: &mut TextEngine,
+    available: (f32, f32),
+    counters: &mut Counters,
+) -> LayoutResult {
+    counters.inc_layout_pass();
     // NodeContext = arena NodeId for text leaves, so the measure
     // closure can find the node's text + computed style.
     let mut tree: TaffyTree<NodeId> = TaffyTree::new();
@@ -308,7 +324,7 @@ pub fn compute_layout(
     ) -> Option<taffy::NodeId> {
         let node = arena.get(id)?;
         let style = styles.get(&id).cloned().unwrap_or_default();
-        if style.display == CssDisplay::None && id != arena.root().unwrap_or(id) {
+        if style.display == CssDisplay::None {
             return None;
         }
         if matches!(node.kind, NodeKind::Text(_)) {
@@ -343,6 +359,19 @@ pub fn compute_layout(
             };
         }
     };
+    // A display:none root has no box at all (and neither does its
+    // subtree): the empty result. The persistent LayoutTree mirrors
+    // this (sync_structure tears down on a none root), and paint
+    // skips nodes without rects either way.
+    if styles
+        .get(&root_id)
+        .is_some_and(|st| st.display == CssDisplay::None)
+    {
+        return LayoutResult {
+            rects: HashMap::new(),
+            root_size: (0.0, 0.0),
+        };
+    }
     let taffy_root = match build(arena, styles, &mut tree, &mut map, root_id) {
         Some(t) => t,
         None => {

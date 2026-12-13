@@ -4,8 +4,8 @@
 //! in the category the changed fields belong to:
 //!
 //! - a `color`/`background` edit is **paint-only** — it must not cost a
-//!   layout pass (the M4 acceptance test asserts `layout_passes()`
-//!   does not move);
+//!   layout pass (the M4 acceptance test asserts
+//!   `counters.layout_passes()` does not move);
 //! - a `padding`/`width`/font edit is **layout** (and therefore paint);
 //! - an `opacity`/`transform` edit is **composite-only**.
 //!

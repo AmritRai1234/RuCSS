@@ -2,23 +2,18 @@
 //!
 //! save-to-restyle-to-layout latency for the demo scene must stay
 //! under ~50 ms, a color edit must produce ZERO layout passes
-//! (asserted via the `layout_passes()` instrumentation counter),
+//! (asserted via the per-instance `Counters` — M5),
 //! a padding edit must relayout, interaction state must survive,
 //! and an unparseable edit must keep the last good stylesheet.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-// `layout_passes()` is still a process-global counter (moves to the
-// app context at M5), so the two tests that read its delta are
-// serialized against each other. (Per-instance RestyleStats is the
-// primary assertion and is parallel-safe.)
-static LAYOUT_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+use rs_layout::restyle::RestyleStats;
 use rs_layout::{
-    NodeArena, NodeId, NodeKind, compute_layout, compute_styles, paint_snapshot,
-    restyle::RestyleStats,
+    NodeArena, NodeId, NodeKind, compute_layout_counted, compute_styles, paint_snapshot,
 };
+use rs_render::instrumentation::Counters;
 // TextEngine is re-exported by rs-layout as LayoutTextEngine.
 use rs_style::parse::parse_stylesheet;
 
@@ -58,6 +53,7 @@ fn apply_reload(
     engine: &mut rs_layout::LayoutTextEngine,
     path: &std::path::Path,
     stats: &mut RestyleStats,
+    counters: &mut Counters,
 ) -> (Duration, Vec<rs_render::DrawCmd>) {
     let start = Instant::now();
     let text = std::fs::read_to_string(path).expect("read css");
@@ -68,7 +64,7 @@ fn apply_reload(
     let new_styles = rs_layout::restyle::apply_styles_with_stats(arena, styles, &rules, stats);
     *styles = new_styles;
     if stats.needs_layout() {
-        let layout = compute_layout(arena, styles, engine, (800.0, 600.0));
+        let layout = compute_layout_counted(arena, styles, engine, (800.0, 600.0), counters);
         *rects = layout.rects;
     }
     let scene = paint_snapshot(arena, styles, rects, engine);
@@ -77,15 +73,14 @@ fn apply_reload(
 
 #[test]
 fn color_edit_zero_layout_passes_and_under_50ms() {
-    let _guard = LAYOUT_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut counters = Counters::new();
     let (dir, file) = temp_css("color", CSS_V1);
     let (mut arena, root, _title) = demo_arena();
     let mut engine = rs_layout::LayoutTextEngine::new();
     let (rules, _) = parse_stylesheet(CSS_V1, "hot.css");
     let mut styles = compute_styles(&arena, &rules);
-    let layout = compute_layout(&arena, &styles, &mut engine, (800.0, 600.0));
+    let layout =
+        compute_layout_counted(&arena, &styles, &mut engine, (800.0, 600.0), &mut counters);
     let mut rects = layout.rects;
     let mut stats = RestyleStats::default();
 
@@ -94,7 +89,7 @@ fn color_edit_zero_layout_passes_and_under_50ms() {
 
     // Edit ONLY a color (padding etc. identical).
     std::fs::write(&file, CSS_V1.replace("#232946", "#8a2be2")).unwrap();
-    let passes_before = rs_render::instrumentation::layout_passes();
+    let passes_before = counters.layout_passes();
     let (elapsed, _scene) = apply_reload(
         &mut arena,
         &mut styles,
@@ -102,8 +97,9 @@ fn color_edit_zero_layout_passes_and_under_50ms() {
         &mut engine,
         &file,
         &mut stats,
+        &mut counters,
     );
-    let passes_after = rs_render::instrumentation::layout_passes();
+    let passes_after = counters.layout_passes();
 
     assert!(
         elapsed < Duration::from_millis(50),
@@ -124,21 +120,20 @@ fn color_edit_zero_layout_passes_and_under_50ms() {
 
 #[test]
 fn padding_edit_relayouts() {
-    let _guard = LAYOUT_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut counters = Counters::new();
     let (dir, file) = temp_css("padding", CSS_V1);
     let (mut arena, _root, _title) = demo_arena();
     let mut engine = rs_layout::LayoutTextEngine::new();
     let (rules, _) = parse_stylesheet(CSS_V1, "hot.css");
     let mut styles = compute_styles(&arena, &rules);
-    let layout = compute_layout(&arena, &styles, &mut engine, (800.0, 600.0));
+    let layout =
+        compute_layout_counted(&arena, &styles, &mut engine, (800.0, 600.0), &mut counters);
     let mut rects = layout.rects;
     let before_child_x = rects.get(&_title).map(|r| r.x).unwrap_or(0.0);
     let mut stats = RestyleStats::default();
 
     std::fs::write(&file, CSS_V1.replace("padding: 24px", "padding: 48px")).unwrap();
-    let passes_before = rs_render::instrumentation::layout_passes();
+    let passes_before = counters.layout_passes();
     let (elapsed, _scene) = apply_reload(
         &mut arena,
         &mut styles,
@@ -146,8 +141,9 @@ fn padding_edit_relayouts() {
         &mut engine,
         &file,
         &mut stats,
+        &mut counters,
     );
-    let passes_after = rs_render::instrumentation::layout_passes();
+    let passes_after = counters.layout_passes();
 
     assert!(elapsed < Duration::from_millis(50), "latency {elapsed:?}");
     assert_eq!(
