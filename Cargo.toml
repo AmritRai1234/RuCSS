@@ -1,0 +1,95 @@
+# RuSS — CSS-first Rust UI framework.
+# Built from "CSS-First Rust UI Framework Build Specification.md".
+# Naming (user rule): project = RuSS, every file/crate/example is named rs*.
+#
+# Spec §1: "Keep dependencies to the ones listed unless you have a strong
+# reason. Explain any addition." Versions pinned below are the newest
+# releases already present in the local cargo registry cache, so the
+# workspace builds offline (`cargo build --offline`). winit/wgpu/syn/quote/
+# proc-macro2/pollster are all spec §5 recommendations; pollster is only a
+# small block_on helper for wgpu's async adapter/device requests.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/rs",
+    "crates/rs-macro",
+    "crates/rs-reactive",
+    "crates/rs-style",
+    "crates/rs-layout",
+    "crates/rs-render",
+    "crates/rs-platform",
+    "crates/rs-dev",
+    "examples",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "RuSS: a CSS-first native UI framework in Rust (no browser, no DOM)."
+
+[workspace.lints.rust]
+# Safe Rust only, workspace-wide (spec memory model). bytemuck traits are
+# derived, never hand-implemented (M1 review, 2026-12-13). Any future
+# unsafe needs a recorded exception in docs/decisions.md first.
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+rs = { path = "crates/rs" }
+rs-macro = { path = "crates/rs-macro" }
+rs-reactive = { path = "crates/rs-reactive" }
+rs-style = { path = "crates/rs-style" }
+rs-layout = { path = "crates/rs-layout" }
+rs-render = { path = "crates/rs-render" }
+rs-platform = { path = "crates/rs-platform" }
+rs-dev = { path = "crates/rs-dev" }
+
+# Real versions confirmed in ~/.cargo/registry (see header note).
+winit = "0.30"
+wgpu = "27"
+pollster = "0.4"
+# M2 additions (fetched current from crates.io per review instruction —
+# NOT left on whatever happened to be cached; see docs/decisions.md):
+# - taffy 0.16: layout engine (spec §5/§9). Features flexbox+block_layout+
+#   grid are on by default upstream; enabling grid explicitly.
+# - lightningcss: spec §5 CSS parser. Pre-release pin is EXACT
+#   (=1.0.0-alpha.72, m2.1 review): its API changes between alphas.
+#   static-self likewise exact (=0.1.2). We use its parser +
+#   declaration model only, never its minifier/transforms.
+# - parcel_selectors 0.28: the selector engine lightningcss itself uses
+#   (Servo `selectors` lineage) — same types, so specificity/matching
+#   come from the parser's own crate rather than a parallel impl.
+#   `static-self`: lightningcss `into_owned` support (owned sheets).
+taffy = { version = "0.16", features = ["flexbox", "block_layout", "grid"] }
+# M3 addition (current crates.io per review instruction, fetched online):
+# cosmic-text 0.19.0 — text shaping/layout + fontdue glyph rasterization
+# (spec §5/§9). Default features include std + fontdb system-font load;
+# we only use the FontSystem/Buffer shaping API + `Cursor`/metrics and
+# embed one bundled font (Inter, OFL) instead of system fonts, so tests
+# are deterministic machine-to-machine.
+cosmic-text = "0.19"
+# M3.1 follow-up (fetched current, sparse index 2026-12-13): lru 0.16 \u2014
+# bounded shaping cache (drag-resize would otherwise mint unbounded
+# per-pixel-width entries). Hand-rolled Vec+bump is possible, but the
+# standard crate is less code to get wrong.
+lru = "0.16"
+# M4 addition (current crates.io per review instruction): notify 9 \u2014
+# filesystem watcher for CSS hot reload. rs-dev only, and only behind
+# the `hot-reload` feature: release builds must not pull it in
+# (verified with `cargo tree` in the M4 report).
+notify = "9"
+# M6 addition (current crates.io): unicode-segmentation — input
+# editing in grapheme clusters (emoji / combining sequences move
+# and delete whole), per the M6 instruction.
+unicode-segmentation = "1"
+lightningcss = { version = "=1.0.0-alpha.72", features = ["into_owned"] }
+parcel_selectors = "0.28"
+static-self = "=0.1.2"
+syn = { version = "2", features = ["full", "parsing"] }
+quote = "1"
+proc-macro2 = "1"
+thiserror = "2"
+
+[profile.release]
+debug = false

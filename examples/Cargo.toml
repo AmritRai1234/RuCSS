@@ -1,0 +1,39 @@
+[package]
+name = "rs-examples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS runnable milestone examples (spec §1: every milestone ends with one)."
+
+[lints]
+workspace = true
+
+[dependencies]
+rs.workspace = true
+# M4: the rs-hot demo uses rs-dev directly (feature-gated watcher +
+# overlay). The release `rs` crate does not enable this by default.
+rs-dev = { workspace = true, features = ["hot-reload"] }
+
+[[example]]
+name = "rs-window"
+path = "rs_window.rs"
+
+[[example]]
+name = "rs-card"
+path = "rs_card.rs"
+
+[[example]]
+name = "rs-layout"
+path = "rs_layout.rs"
+
+[[example]]
+name = "rs-text"
+path = "rs_text.rs"
+
+[[example]]
+name = "rs-hot"
+path = "rs_hot.rs"
+
+[[example]]
+name = "rs-form"
+path = "rs_form.rs"

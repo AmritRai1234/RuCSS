@@ -1,0 +1,13 @@
+[package]
+name = "rs-style"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS style engine: CSS parse, selector match, computed style (spec §8)."
+
+[lints]
+workspace = true
+
+[dependencies]
+lightningcss.workspace = true
+static-self.workspace = true

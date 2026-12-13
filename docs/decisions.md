@@ -1,0 +1,778 @@
+# RuSS design decisions
+
+Answers to spec §16 open questions, plus smaller choices made while
+building. Append a dated entry per decision; never rewrite history
+superseded decisions get a "Superseded by" note instead.
+
+## Naming (user instruction, 2026-12-13)
+
+- Project name: **RuSS** (was the spec placeholder "Styleforge").
+- Every file, crate, example and module is named `rs*`:
+  `rs`, `rs-macro`, `rs-reactive`, `rs-style`, `rs-layout`, `rs-render`,
+  `rs-platform`, `rs-dev`; example `rs-window` (`examples/rs_window.rs`).
+- Public API reads `use rs::prelude::*;` and `rs::run(Counter);`.
+
+## Dependencies (spec §1, §5)
+
+Added beyond the spec's table, with reasons:
+
+- **`pollster` 0.4** — one-line `block_on` for wgpu 27's async
+  `request_adapter`/`request_device` at startup. Tiny, ubiquitous.
+- Versions pinned to what is already in the local cargo registry cache
+  (`winit 0.30`, `wgpu 27`, `syn 2`, `quote 1`, `proc-macro2 1`,
+  `thiserror 2`) so the workspace builds offline. Revisit when going
+  online/multi-platform (M10 acceptance includes Windows/macOS).
+
+## M0 scaffolding choices
+
+- Edition **2024**, `unsafe_code = forbid` workspace-wide (spec's memory
+  model is safe Rust; any future unsafe needs a recorded exception here).
+- Every spec-§4 crate exists from M0, with placeholder types carrying the
+  spec-fixed shapes; behaviour lands in its own milestone (§12).
+- `rs-dev` is an optional dependency of `rs`, enabled only by the
+  `hot-reload` feature (spec §7: release builds contain no dev code).
+- `rs-platform` does not depend on `rs` (would cycle). The public crate
+  bridges via a local newtype carrying the component `NAME`;
+  `rs::prelude::Component` is the user-facing trait.
+- Render-on-demand from day one: `ControlFlow::Wait`, redraw requested
+  on create/resize only; idle windows draw no frames (spec §9).
+
+## M1: Vello vs custom wgpu pipeline (spec §16.2) — decided
+
+**Decision: custom wgpu pipeline with SDF rounded rectangles.** No
+benchmark was run (Vello is not in the local registry cache); this is a
+reasoned choice, revisited only if arbitrary vector paths are needed.
+
+- UI primitives (rounded rects, borders, shadows, gradients) are simple
+  shapes an SDF fragment shader handles well; one pipeline, no extra
+  dependency tree, fast startup (spec §13 target <150 ms cold).
+- Vello's advantage is general path rasterization (fine art, icons,
+  complex clips). If M3 text or later features need that, Vello can be
+  adopted behind the same display-list interface — `DrawCmd` entries
+  become path commands and the pipeline swaps without touching layout
+  or components.
+- Cost accepted: shadows/gradients need their own shader work (M2+)
+  instead of coming free with a path rasterizer.
+
+## M1: one recorded unsafe exception — SUPERSEDED (reviewer decision, applied pre-M2)
+
+-~~ Workspace default was briefly `unsafe_code = warn` for a manual
+  `bytemuck::Zeroable` impl in `rs-render`. ~~ **Superseded:** the
+  bytemuck *derive* (`features = ["derive"]`, `#[derive(Pod, Zeroable)]`)
+  does the same job with no hand-written unsafe, so the workspace is
+  back to `unsafe_code = "forbid"` everywhere and the manual impl +
+  crate-local allow are gone. Final state: no unsafe exceptions. Any
+  future unsafe requires a new entry here *and* a derivation attempt
+  first (reviewer's slippery-slope point).
+
+## Spec §16 open questions — status
+
+1. **Component naming** (macro header vs file name): *open, decide at M8.*
+2. **Vello vs custom wgpu pipeline**: **decided at M1 — custom wgpu SDF**
+   (see above; no benchmark run, Vello available later behind `DrawCmd`
+   if arbitrary paths are needed).
+3. **Props/slots syntax**: *open, decide at M8.*
+4. **Global/shared state**: *open, decide at M5/M8.*
+5. **Keyed lists**: *open, decide at M8.*
+6. **Assets loading/hot reload**: *open, decide at M3/M4.*
+
+## M2: CSS parser, selector matcher, layout (2026-12-13)
+
+Versions fetched **current from crates.io** (reviewer instruction — not
+the local cache): `taffy 0.16.1`, `lightningcss 1.0.0-alpha.72`,
+`parcel_selectors 0.28.3`, `static-self 0.1.2`. `Cargo.lock` is now
+committed (`.gitignore` line removed): this workspace ships runnable
+examples, so reproducible builds beat library convention.
+
+- **No hand-rolled grammar.** lightningcss parses (with error recovery);
+  parcel_selectors — servo `selectors` lineage, and the crate
+  lightningcss itself parses selectors into — does specificity,
+  combinators and structural pseudo-classes. An earlier `selectors
+  0.43` + `cssparser` workspace entry was removed unused: using the
+  parser's own selector types avoids a parallel impl mismatch.
+- **lightningcss's `Selectors` type is private upstream**
+  (`mod private`). Workaround: `rs-layout::selector_match::ElemRef` is
+  generic over `Impl` with the associated-type equalities to
+  lightningcss's public types as bounds; inference unifies `Impl` with
+  the private type at the `matches_selector_list` call site.
+- **`OpaqueElement::new` needs no unsafe from us**: its signature is
+  safe upstream (the transmute is inside parcel_selectors) and tokens
+  are only equality-compared in a match pass. So M2 needed **no**
+  unsafe exception — `forbid` holds. (An earlier module doc claiming
+  the constructor was unsafe was wrong and corrected.)
+- **Dependency placement**: `rs-style` = parse + `ComputedStyle` +
+  `var()` resolution + warnings. `rs-layout` = node arena, the
+  `Element` adapter, cascade *ordering*, Taffy mapping, paint snapshot
+  (it needs the arena and `rs-render`'s `DrawCmd`). Putting the
+  `Element` impl in `rs-style` would cycle.
+- **Cascade**: key `(important, specificity, rule order, decl index)`
+  ascending. Custom properties apply first onto the inherited map,
+  then regular declarations resolve `var()` against that snapshot;
+  unresolved `var()` = unset (inherited/initial stands), self-reference
+  terminates via depth cap 16. Specificity = max over the selector
+  list (approximation vs matching-selector specificity — parcel's bool
+  matcher doesn't report the winner; see deferred.md).
+  `!important` is honored by the cascade even though v1 authoring
+  avoids it (spec §8): the parser records the flag, so honoring it is
+  the cheap correct behavior.
+- **`box-sizing: border-box` everywhere** in the Taffy mapping
+  (matches the Chromium reference and the least-surprising UI default).
+- **Numeric layout verification**: an HTML reference page was measured
+  in headless Chromium via `getBoundingClientRect()` (root 400x72;
+  items at x=16/128/240, y=16, 100x40); the Rust test asserts the same
+  rectangles within 0.5px (Taffy rounding disabled). Screenshots stay
+  blocked on this machine (compositor lacks capture protocol).
+- `lightningcss` is an alpha (`1.0.0-alpha` pin) — accepted; our usage
+  is parse + owned rules + serialization, all stable surface. Revisit
+  pin at M10.
+
+## m2.1 review fixes (2026-12-13)
+
+- **Selector-list specificity (the one required fix).** Parse now
+  splits every selector list into one rule per selector sharing the
+  source order, so a rule's specificity is its single (matching)
+  selector's. `.a, #b { color: red }` matched via `.a` no longer
+  borrows `#b`'s id specificity. Regression test in `cascade.rs`
+  covers both orders and the id-matched case.
+- **`box-sizing: border-box` is an intentional RuSS default** (not
+  an accident of the Taffy mapping): real CSS defaults to
+  `content-box`, but a UI toolkit's least-surprising default is that
+  `width` includes padding+border. The Chromium reference HTML sets
+  `* { box-sizing: border-box }` explicitly so comparisons are fair.
+- **Exact pins for pre-release deps**: `lightningcss = "=1.0.0-alpha.72"`,
+  `static-self = "=0.1.2"` — alpha APIs change between releases;
+  `Cargo.lock` is committed as the second line of defense.
+- **`disable_rounding` is a logical-space/test setting.** Taffy
+  rounding snaps in whatever units layout uses (logical px here),
+  which is wrong at 2x. Layout stays unrounded in logical px;
+  physical snapping happens where the scale factor is known —
+  M1's SDF rasterizes in physical space, M3 glyphs rasterize at
+  physical size. Re-check if any future path paints logical-space
+  bitmaps.
+- **Layout-pass counter added now** (`rs_render::instrumentation::layout_passes`),
+  ahead of the M5 persistent-Taffy-tree work, so M5 tests can assert
+  "one node changed ⇒ ≤1 pass over the affected subtree" rather
+  than retrofitting measurement.
+- Tags: `m1` added retroactively at `6562895`; every milestone now
+  has a rollback point.
+
+## M3 — text (2026-12-13)
+
+- **Bundled font: Inter 4.1 statics** (Regular/Medium/Bold) from the
+  official rsms/inter release, embedded via `include_bytes!` with the
+  SIL OFL 1.1 license (`crates/rs-render/assets/fonts/OFL-LICENSE.txt`).
+  Static faces (not the variable font) make weight mapping
+  deterministic: 400 → Regular, 500–699 → Medium, 700+ → Bold.
+  System fonts are deliberately *excluded*: cosmic-text 0.19's
+  `FontSystem::new_with_fonts` also calls `db.load_system_fonts()`,
+  which would make shaping machine-dependent — so the `FontSystem`
+  is built from a hand-made `fontdb::Database` loaded with only the
+  three bundled faces. System fallback is deferred (see
+  `docs/deferred.md`).
+- **cosmic-text 0.19.0**, fetched current from crates.io (sparse
+  index), not from the local cache. It re-exports its fontdb 0.23 as
+  `cosmic_text::fontdb`; there is intentionally **no direct fontdb
+  dependency** (a second fontdb version's `ID`/`Source` types don't
+  match). Shaping is logical-px and cache-keyed by
+  (text, size, weight, line-height, letter-spacing, align, width);
+  the `shaping_runs()` instrumentation counter increments only on a
+  cache miss, so tests can prove an unchanged node is not reshaped
+  and a resize reshapes only at the new width.
+- **Two cosmic-text facts found numerically:** (a) `Attrs::letter_spacing`
+  is in EM units (1.0 ≈ +font_size px/glyph) while CSS is px — we
+  convert (value / font_size) when building attrs; (b) `layout_runs`
+  `line_y` is a baseline measured from the buffer top, so glyph
+  origins are re-based by the first run's `line_y - line_height` to
+  get CSS line-box coordinates (height = lines × line-height).
+- **Physical-size rasterization + one-atlas repack policy.** Glyphs
+  rasterize at `font_size × scale` (logical raster scaled up would
+  be blurry at 2x) into a single 2048² R8_unorm atlas, shelf-packed,
+  one texture live at a time. Only when a *new* glyph at the current
+  scale overflows does everything repack (and the text vertex cache
+  rebuilds, like a scene change). Scale changes repack too — the
+  shaping cache is logical-px keyed, so a scale change never
+  reshapes. `PlacedGlyph` carries cosmic's opaque `fontdb::ID`
+  verbatim (0.23's slotmap ID has no public inner to reduce to).
+- **Rounding (m2.1 item 4) resolved:** logical-space Taffy rounding
+  stays off permanently — snapping in logical px is wrong at 2x.
+  Physical correctness comes from drawing in physical px: rects are
+  scaled at compile (M1) and glyphs rasterize at physical size (M3).
+- **Taffy measure wiring:** text leaves carry the arena `NodeId` as
+  Taffy context and their own computed style; the measure closure
+  shapes at the available width and delegates to
+  `taffy::compute_leaf_layout`, which applies padding/border and
+  min/max clamping around the *content* size we return. One
+  `TextEngine` (the renderer's) is shared by layout, paint and
+  raster through the platform `SceneFn`, so all three hit the same
+  shaping cache.
+- **Chromium line-break divergence (diagnosed, M3.1):** at 120px,
+  cosmic-text wraps "the quick brown fox jumps over the lazy dog
+  and runs far away" (16px/20px Inter) into 5 lines where Chromium
+  takes 4; both agree at 140px (4 lines). We found the actual cause
+  rather than shrugging: a throwaway probe fed a hand-rolled greedy
+  word-wrap simulation with cosmic-text's OWN per-word advances
+  (space = 4.5px at 16px) and it reproduced cosmic's breaks EXACTLY
+  at 120px ("the quick" / "brown fox" / "jumps over the" /
+  "lazy dog and" / "runs far away"), 130px and 140px. So cosmic's
+  line breaker is faithful greedy wrap given its advances — the
+  divergence is advance measurement (harfrust shaping/kerning/
+  rounding vs Chromium's HarfBuzz stack), where small per-word
+  differences accumulate to roughly one word-width across a line
+  and flip the last break. It is NOT breaker tie-breaking,
+  trailing-space handling, hyphenation, or long-unbreakable-word
+  handling (this sentence has none of those). If line-fidelity
+  against browsers ever becomes a requirement, the fix lives in
+  shaping advances (or a browser-compatible breaker fed by them),
+  not in the wrapper. The text fixtures (`text-wrap` at 140px,
+  `text-spacing` at 600px) assert agreement where the engines
+  agree, within the suite's 0.75px. `overflow-wrap`/`word-break`
+  are unsupported — see `docs/deferred.md`.
+
+
+## M3.1 — reviewer follow-ups (2026-12-13)
+
+- **Bounded shaping cache (item 1).** The `HashMap` became
+  `lru::LruCache` capped at 512 entries (`DEFAULT_SHAPE_CACHE_CAPACITY`,
+  `TextEngine::with_capacity` for tests). Width stays in the key
+  (wrapping depends on it) so a drag-resize churns entries, but the
+  cap bounds it; a miss just reshapes. Test `shaping_cache_stays_bounded`
+  shapes 200 widths against a cap-16 engine and proves eviction.
+- **Per-instance counters (item 2).** `shaping_runs` moved from the
+  process-global static in `rs-render::instrumentation` onto
+  `TextEngine` (`engine.shaping_runs()`); the static test-serialization
+  mutexes are gone and text tests run in parallel. The other three
+  globals (frames/rebuilds/layout passes) still await the M5 app
+  context — the shaping counter was the one with live tests.
+- **Pixel harness (item 4).** `rs-render::headless` renders a scene
+  offscreen (`Rgba8UnormSrgb`, normal adapter then `force_fallback_adapter`),
+  reads it back, and asserts probe points with tolerances (fill/border/
+  clear colors, glyph ink, 2x physical size). It immediately caught a
+  real M1 bug: the fragment shader's border/fill mix was inverted
+  (interior drew the border color, the band drew the fill). Fixed in
+  `pipeline.rs` with a comment.
+- **Line-break diagnosis (item 3):** see the M3 paragraph above —
+  greedy simulation from cosmic's own advances reproduces cosmic
+  exactly, so the cause is advance measurement, not the breaker.
+- **Word-width experiment (M4.1, reviewer item 1) — hypothesis
+  REFUTED, real cause found.** Measured 17 single words at 16px
+  Inter in Chromium (`getBoundingClientRect`, same bundled font)
+  vs cosmic-text's shaped width. Cosmic is wider on **every**
+  word: total 649.6 vs 558.1 (+16.4%), per-word +10–23% — not a
+  small rounding drift. A second probe isolated the cause:
+  single glyphs agree approximately ("W" 15.77 vs 15.11, "i"
+  3.88 vs 4.45, "m" 14.02 vs 12.45), but width does **not**
+  accumulate linearly in cosmic — "ill" (11.63) is *narrower*
+  than "i"+"l"+"l" (3.88×3 = 11.63, equal) while "mim" in cosmic
+  is 31.91 vs Chromium 29.34 even though "mi" pairs kerning… the
+  telling case: cosmic "the" = 24.02 vs Chromium 19.55 (+4.48
+  for 2 inter-glyph gaps ≈ +2.24/gap) and "framework" +11.25
+  over 8 gaps ≈ +1.4/gap. Per-gap excess ≈ 1.5–2.2px at 16px
+  ≈ 0.1–0.14em. That is the signature of cosmic-text applying a
+  default **letter-spacing/tracking** even when
+  `Attrs::letter_spacing(0.0)` is set explicitly (our code passes
+  `style.letter_spacing / font_size` = 0.0 — so either cosmic
+  treats 0.0 as "unset → default tracking", or `Shaping::Advanced`
+  adds tracking between glyphs). Single glyphs (no gaps) agree;
+  words diverge with gap count. **Verdict:** the 5-vs-4 line
+  divergence is *not* Chromium rounding Advances — it is a
+  systematic per-gap tracking excess in our cosmic-text shaping
+  path. Fix direction for a future milestone: investigate
+  cosmic-text 0.19's letter-spacing default (try omitting the
+  call entirely vs setting an explicit negative, or
+  `Shaping::Basic`) and re-run this table; do NOT paper over it
+  with a fudge factor. The Chromium text fixtures currently pass
+  within tolerance at their chosen widths, so this is recorded
+  as a known measurement bias, not patched blind.
+
+## M4.2 — text-width bias: harness bug, not engine bias (2026-12-13)
+
+The M4.1 verdict above ("systematic per-gap tracking excess in
+cosmic-text") is **retracted**. The reviewer ordered experiments
+in order — (1) omit `letter_spacing`, try `Shaping::Basic`;
+(2) confirm kerning; (3) Inter text-vs-Display cut; (4) re-run the
+word table. All four were run; none of the engine-side suspects
+was the cause:
+
+- **Inter files are fine:** raw hmtx advances at 16px match
+  cosmic's shaped widths exactly (e.g. "the" = 24.02px), and the
+  bundled faces are the text cut (family "Inter", UPM 2048).
+  Chromium's M4.1 number for "the" (19.547px = 2503 units) matches
+  NO kernable quantity in this font (hmtx sum 3075, no th/he kern
+  pairs exist) — it was a different font entirely.
+- **`letter_spacing` and `Shaping::Basic` are innocent:** widths
+  are identical with the call omitted, with `Shaping::Basic`, and
+  with explicit `kern=1/0/2` Attrs features (harfrust applies GPOS
+  kern by default; this font simply has no pairs for these words).
+- **The real cause was the Chromium harness, twice over:** the
+  text fixtures' `@font-face` used `../../../crates/...` from
+  `tests-references/` (= `/home/crates/...`, nonexistent) AND
+  measured synchronously before any font loaded. Chromium fell
+  back to Noto Sans. With `document.fonts.load(...)` awaited and
+  the path fixed to `../crates/...`, Chromium+Inter agrees with
+  cosmic-text to ~0.01px on all 23 probed words (permanent test
+  `word_widths_match_chromium_loaded_inter`; fixture
+  `tests-references/word-widths.html`). A missing Bold `@font-face`
+  in text-bold made that fixture's load reject; added.
+- **Consequence:** the M3/M3.1 "5-vs-4 lines at 120px" divergence
+  diagnosis also needs correction — its Chromium side measured
+  the fallback font. Re-checked at 120px with Inter loaded:
+  Chromium wraps the test sentence to 4 lines, and our engine
+  produces 4 lines too (`wrapping_line_counts_and_heights_at_
+  several_widths` expects 1/2/4 at 600/200/120px). The greedy-
+  simulation finding (cosmic's breaker is faithful given its
+  advances) stands; the advances were never biased.
+- Fixtures regenerated (expected.json; `text-wrap` height moves
+  80→80 coincidentally at 140px, but all text rects now record
+  real Inter). The two `letter_spacing` production changes that
+  survive (omit the Attrs call when spacing is 0) are behavior-
+  neutral cleanup, kept because `None` is cosmic's own default.
+
+## M4 — CSS hot reload (2026-12-13)
+
+- **Watch the directory, not the file.** Editors that save via
+  write-temp-then-rename replace the inode; a single-file watcher
+  stops firing after the first such save. `rs-dev` watches the
+  stylesheet's parent directory (non-recursive) and filters events
+  by path. Events are debounced ~30 ms so a burst of editor writes
+  (create+write+chmod+rename) coalesces into one reload. A sibling
+  file edited in the same directory never delivers a reload — the
+  path filter is tested.
+- **Half-written reads are transient.** `read_css_with_retry`
+  retries once after 8 ms when a read fails or returns empty
+  mid-save; an empty file after the retry is handed to the parser
+  (which yields zero rules + warnings, handled as an error-level
+  reload — see below) rather than crashing.
+- **Wake the loop, never poll.** The watcher thread owns no event
+  loop: it sends `ReloadEvent`s over an `mpsc` channel and invokes
+  a wake callback. The platform installs an `EventLoopProxy` into
+  a `WakeSlot` (`OnceLock`) before setup runs, so the watcher gets
+  a `Send` closure with no locks held at wake time. winit delivers
+  it as a user event; the handler drains the channel, restyles,
+  and calls `request_redraw()`. `ControlFlow::Wait` is untouched —
+  idle CPU over 3 s measured 0 ticks in the live smoke.
+- **Restyle by diff, per category.** `rs-layout::restyle`
+  recomputes computed styles, compares old vs new field-by-field
+  per node, and marks only the matching dirty category:
+  Layout = display/flex/grid geometry, sizes, margins/padding/
+  border-width/inset, flex-grow/shrink/basis, font properties
+  (they change text metrics); Paint = background, color, border
+  color/radius, box-shadow; Composite = opacity, transform,
+  scale/translate/rotate, transition. A custom-property-only
+  change marks nothing (no visible effect until consumed).
+  Counters are per-instance (`RestyleStats`): cumulative restyles
+  plus per-edit changed/layout/paint/composite node counts.
+  A color edit provably runs ZERO layout passes (asserted in
+  `hot_reload.rs` against both the stats and the global
+  layout-pass counter; serialized only for the latter — the
+  remaining globals move to app context at M5).
+- **Interaction state survives by construction.** The swap touches
+  only the styles map; arena nodes (hover/focus/active flags) are
+  never rewritten, and `compute_styles` re-reads them during
+  matching, so `:hover`/`:focus` rules re-apply against the new
+  stylesheet. Unit-tested with hovered+focused set before reload.
+- **Two error levels, classified at the source.** The first
+  implementation checked warning MESSAGES for a parse-failure
+  substring — and the live smoke proved that dead: with
+  lightningcss `error_recovery`, garbage parses "successfully"
+  with recovery warnings and zero rules, so the degraded parse
+  was applied and 11 nodes restyled. Fixed properly: `CssWarning`
+  now carries `CssLevel` — `Error` for lightningcss ParserErrors
+  (invalid selector/declaration, unexpected token, end of input)
+  and total parse failure, `Warning` for unknown properties.
+  Warnings are logged `file:line:col` and the recovered rules
+  still apply; any Error keeps the last good stylesheet and sets
+  the overlay state. The overlay (`rs-dev::overlay`) is drawn on
+  top of the scene by the M3 text engine — white bold text with
+  message, file, line, column and the offending source line over
+  a dark-red bar — and clears itself on the next good parse.
+- **Feature gate.** `notify` and the overlay live behind
+  `hot-reload` in `rs-dev` (`dep:notify`, optional). The `rs`
+  crate's feature is `["rs-dev/hot-reload", …]` — the first
+  version omitted `/hot-reload` on the rs-dev side, silently
+  shipping a hot build with no watcher; `cargo tree` caught it.
+  Verified: `cargo tree -p rs` and `-p rs --release` contain no
+  notify; with the feature, `notify v9.0.0` appears. The examples
+  package enables the feature for the `rs-hot` demo only.
+- **Latency.** Headless tests assert read+parse+diff+(layout if
+  needed)+paint < 50 ms for the demo scene. Live demo logs:
+  color edit 642 µs (`layout=0 paint=1`), padding edit ~8 ms
+  (layout pass included) — well under the 100 ms target including
+  a frame. One wart (accepted at M4): the wake handler restyles
+  with a throwaway `TextEngine` because the renderer's engine is
+  only reachable inside draw; cache keys are identical so the
+  scene shapes hit on the real engine. M5's app-owned engine
+  removes this.
+- **Demo.** `cargo run --example rs-hot [path.css]` loads a real
+  stylesheet from disk (default `examples/hot.css`); editing
+  color/padding/font live-updates the window; breaking the syntax
+  shows the overlay and keeps the last good look.
+
+## M5 — reactive core (design note, written before code)
+
+Spec §6. This note fixes the decisions the M5 acceptance tests
+depend on; implementation follows it.
+
+- **Counters vs the thread-local runtime** (review amendment):
+  app counters (frames/rebuilds/layout-passes) live on the
+  `Renderer`/`Counters` instance the test drove — never on the
+  runtime — while reactive state lives in the thread-local.
+  Each test thread gets a fresh thread-local runtime
+  automatically, and a dedicated test runs work on two threads
+  and asserts neither sees the other's signal writes, effect
+  runs or counters.
+- **Storage: one thread-local runtime.** `Signal<T>`/`Memo<T>` are
+  `Copy` handles (arena index + generation, `PhantomData<fn() -> T>`)
+  into a single-threaded `Runtime` held in a `thread_local!`.
+  Justification: the spec's headline ergonomics
+  (`on_click(|| count += 1)`, `text { count }`) require handles that
+  work inside arbitrary closures with no explicit context threaded
+  through; winit's event loop is single-threaded anyway, so a
+  thread-local is not a limitation in practice — it mirrors how
+  the platform already owns the loop on one thread. Handles are
+  `!Send` by construction (`PhantomData<*mut ()>`), so sharing a
+  signal across threads is a compile error, not a data race.
+  `Runtime::new()` installs a fresh runtime into the thread-local
+  (tests use one runtime per test; `Drop` restores the previous
+  one, so nested runtimes are safe). No global statics beyond the
+  thread-local slot itself.
+- **Push-dirty / pull-clean (glitch-free), three states**
+  (review amendment — a single dirty flag is not enough):
+  `Clean`/`Check`/`Dirty`. A signal write **pushes** `Dirty`
+  ONLY to its direct dependents (memos/effects that read it) and
+  `Check` to everything transitively downstream. On read, a
+  `Check` computation first verifies its sources: it settles each
+  memo source (recursively) and compares that source's version
+  against the version recorded when this computation last ran;
+  it recomputes ONLY if a source's version actually moved.
+  `Dirty` recomputes unconditionally. This is what makes
+  "memo recomputes to an equal value → dependents don't run"
+  correct (the memo's version stays put on equal results, so
+  downstream `Check` verifies clean) and what makes the diamond
+  (a → b,c → d) run each node exactly once with no glitches.
+  Equality short-circuits at both levels: an equal signal write
+  notifies nobody.
+- **Dynamic dependencies.** Every computation run clears and
+  re-tracks its source list; subscriptions are rebuilt from what
+  the run actually read. An `if` that stops reading a signal
+  stops subscribing to it.
+- **Scopes and disposal.** A `Scope` owns the computations created
+  while it is current (RAII guard; nested scopes form a tree).
+  Dropping a scope recursively disposes its effects/memos and
+  unsubscribes them from every source. The runtime counts live
+  subscriptions so tests can assert zero leaks.
+- **Write-in-flush / read-after-write** (review amendment):
+  effects may write signals; those writes are processed within
+  the same flush (bounded by the 100-iteration cap). A memo read
+  immediately after a write — e.g. inside an event handler,
+  before effects flush — returns the *fresh* value: memos pull
+  (settle `Check`/`Dirty`) on every read regardless of flush
+  state; only effects are deferred to frame time.
+- **Frame coalescing.** Writes never run effects synchronously
+  outside `batch`; they mark effects stale and schedule a flush.
+  The flush runs at frame time (`Runtime::flush` from the draw
+  path) or at batch end on non-app threads — one flush per frame,
+  effects parent-before-child (creation order within a scope
+  generation = template order). A signal write during a flush
+  schedules exactly one more flush (bounded, see cycles).
+- **Edge cases, defined:** writing a signal inside an effect is
+  allowed and schedules a re-flush (the standard
+  "effect writes its own dependency" pattern converges via the
+  equality check); a write cycle that does not converge trips a
+  flush-iteration cap (100) and panics with a named message
+  instead of looping forever — detected, reported, never hung.
+  Panics are caught with `catch_unwind`. **Config check
+  (review amendment): the workspace sets no `panic` profile in
+  any `Cargo.toml`, so the default `panic = "unwind"` applies in
+  both dev and release and `catch_unwind` works.** After a
+  caught panic the effect is marked *failed* (not disposed): it
+  is not re-run until one of its inputs actually changes, so a
+  permanently-panicking effect cannot loop the flush; the error
+  is recorded on the runtime (`runtime.panics()`), and the
+  runtime stays usable. `peek()`/`untracked()` read without subscribing.
+- **Frame wake-up.** The runtime carries an optional redraw
+  callback (installed by the platform layer through the existing
+  `WakeSlot`/proxy seam, M4). A write that actually changes a
+  value and has live dependents invokes it once per flush cycle;
+  no writes means no wake-ups, preserving 0% idle CPU.
+- **Persistent Taffy tree.** `LayoutTree` owns a long-lived
+  `TaffyTree<NodeId>` plus arena→taffy id maps and the canvas
+  wrapper, built once per structure. Style/content changes call
+  `set_style`/`mark_dirty` on the one node (Taffy propagates
+  dirtiness to ancestors internally — a text change relayouts
+  only its affected path). Structure changes (create/remove/
+  reparent) patch the tree surgically; there are no tree
+  mutation APIs in `NodeArena` today, so M5 adds `insert`/
+  `reparent` (with generation bumps) and the layout tree mirrors
+  them. `compute_layout` (rebuild-per-call) stays as the
+  reference implementation the Chromium suite validates; the
+  persistent path must produce identical rects. **Differential
+  test (review amendment, riskiest part):** a seeded random
+  mutation sequence (insert/remove/restyle/text change, a few
+  hundred steps) is applied to the persistent tree, and after
+  EVERY step its rects are compared against a fresh rebuild —
+  any divergence fails the test immediately.
+- **Paint fragments are LOCAL** (review amendment): per-node
+  fragments store commands in node-local coordinates; the node's
+  position is applied at composition time. Moving a parent then
+  costs zero fragment rebuilds for descendants — absolute
+  fragments would invalidate every descendant cache and break
+  the "only the affected node" promise. The same rule is the
+  plan for scroll offsets and transforms (M6/M7): keep them out
+  of the fragment, apply at composition.
+- **Incremental paint.** The silent cost found while designing:
+  `paint_snapshot` re-shapes every text node on every call (the
+  M3 cache hides the shaping *runs*, but untouched nodes were
+  still walked and re-emitted). M5 adds `PaintCache`: per-node
+  cached `Vec<DrawCmd>` fragments keyed by a node-local revision
+  (content/style/rect). A frame re-emits only nodes whose
+  revision moved (or that are newly visible), reusing fragments
+  verbatim for the other 999 — which is what makes "exactly one
+  text reshape per click" literally assertable.
+- **Counters move onto the app at the start of M5** (reviewer
+  item 3): frames drawn, display-list rebuilds and layout passes
+  become fields of `rs_render::instrumentation::Counters`,
+  owned by `Renderer` (frames/rebuilds) and threaded into layout
+  (passes). The process-global statics are deleted; tests assert
+  per-instance numbers in parallel. The M4 `hot_reload.rs`
+  serialization Mutex goes away with them.
+- **Transitions on reload snap.** Recorded for M7 (reviewer
+  item 2): a stylesheet hot-reload applies changed values
+  discretely — no transition may start from a reload — while
+  runtime-driven changes (state, hover) may animate. M5's
+  restyle keeps this representable: `apply_styles_with_stats`
+  already classifies per node; M7 consumes the flag.
+
+## M5 — implemented (reactive core + pipeline)
+
+The design note above was implemented as written, with these
+recorded resolutions:
+
+- **Three-phase borrow-free drivers (the core architectural
+  lesson).** The first implementation held `RefMut<Runtime>`
+  across user closures and deadlocked on re-entrant
+  `Signal::get`/`Memo::get` (15/17 tests: "RefCell already
+  borrowed"). The final shape keeps *no* runtime borrow across
+  user code: closures are taken out of their slots (running guard
+  marks them), run borrow-free under a separate `TRACK`
+  thread-local, then put back and committed under a short borrow.
+  Free drivers (`run_memo_free`, `verify_check_free_fn`,
+  `execute_effect_free_fn`, `flush_free`…) do only short-borrow
+  work. This is the single most important structural decision in
+  the crate — any future refactor must preserve it.
+- **Memo equality short-circuit.** `Memo::new` installs derived
+  `PartialEq` as the default equality; an equal recomputation
+  does not bump the memo's version, so `Check` dependents verify
+  "unchanged" and never run (the diamond/memo-equal tests).
+  `Memo::new_with` overrides. A `settled_equal` shortcut flag was
+  tried and *removed as unsound* (it skips verification when a
+  later source changed).
+- **Panics.** Workspace default is unwind (no `panic=abort`
+  profile — verified). Caught effect panics mark the effect
+  `failed`; it does not re-run until a source changes value.
+  Caught memo panics keep the previous value; a never-computed
+  memo panics on `get` with a message pointing at `panics()`.
+- **Effects writing signals** run in the same flush, bounded by
+  `MAX_FLUSH_ITERATIONS = 100` with a clear panic message; the
+  two-effect bounce test triggers it from outside. Reading a memo
+  right after writing its source in a handler returns the fresh
+  value (pull-settle), even though effects flush later.
+- **Slot generations (fixed at closeout).** Handles are
+  index+generation, but reuse originally always wrote generation
+  1 — a disposed comp's handle could alias a new occupant of the
+  same slot. Fixed: dead slots remember their generation; the
+  next occupant gets gen+1. Regression test
+  `stale_comp_handle_never_aliases_reused_slot` (disposed-handle
+  `peek` panics before *and* after reuse). Scopes still never
+  reuse (append-only) but carry the generation for symmetry.
+- **Counters are per-instance everywhere** (reviewer item):
+  `rs_render::instrumentation::Counters` (frames/rebuilds/layout
+  passes) owned by `Renderer` and threaded by value; shaping
+  counter on `TextEngine`; reactive stats per thread-runtime.
+  The M4 `hot_reload.rs` test Mutex is gone; tests run parallel.
+- **Counters vs the thread-local runtime** (reviewer tension):
+  tests read `stats()` for the runtime they installed on their
+  own thread (`RuntimeGuard`); the two-thread test proves
+  disjoint numbers. Frame/layout/paint counters are *not* in the
+  runtime — they live on `Pipeline`/`Renderer` values.
+- **Persistent Taffy tree (`tree.rs`).** `LayoutTree` mirrors the
+  arena in a long-lived `TaffyTree`: `sync_structure` patches
+  (remove vanished incl. display:none, attach new subtrees
+  whole, fix child order) with teardown+rebuild only on root
+  change / canvas flip; `set_style`/`mark_dirty` patch single
+  nodes. `dirty_path_len` snapshots visited = dirty ∪ ancestors
+  before compute. One real semantic decision surfaced by the
+  fuzz: **a `display:none` root now lays out to nothing** (empty
+  rects, root_size (0,0)) in *both* paths — the rebuild path was
+  changed to match (its old "root kept with zero rect, children
+  laid out" behavior was the arbitrary one).
+- **Differential fuzz:** 300 seeded steps (insert/remove/
+  reparent/restyle/text) comparing persistent vs rebuild after
+  every step — caught the display:none-root divergence at step
+  27 on its first run. `compute_layout` stays as the permanent
+  reference.
+- **Paint fragments are LOCAL** (`paint.rs::PaintCache`): node-
+  local fragments keyed by content+style+size (never position);
+  composition translates. Text fragments compare a *cheap key*
+  (text/style/align/width/color/insets) before shaping — this
+  matters: a 999-text tree thrashes the bounded 512-entry engine
+  LRU to 0% hits if every frame shapes every node, so "unchanged
+  node isn't reshaped" is structural (cheap-key + tree measure
+  memo), not an LRU accident. Cache output is unit-tested equal
+  to `paint_snapshot`.
+- **Measure memo** (`tree.rs`): last (text, style, align, width
+  bits) → size per node; Taffy's measure closure consults it
+  before the engine. Pruned on dead ids in `sync_structure`.
+- **Pipeline (`pipeline.rs`):** owns tree+cache+styles+engine;
+  `bind_text`/`bind_classes` hole effects write the arena and
+  mark dirty flags; `frame()` flushes effects, restyles iff
+  class holes asked, layouts iff dirty, composes paint, counts a
+  frame iff anything ran. `Clean` = zero counters moved. Hole
+  effects are in `rs-layout` (it now depends on `rs-reactive`):
+  the arena is the thing they write, so the binding belongs next
+  to it; `rs` re-exports keep the public surface unchanged.
+- **Wake bridge:** `rs_platform::bind_reactive_wake(&WakeSlot)`
+  installs the reactive wake callback posting `WakeEvent`s — the
+  loop stays in `ControlFlow::Wait`; verified by the reactive
+  deferred-mode tests (wake once per cycle, clean graph silent).
+- **Acceptance (exact numbers, `tests/acceptance.rs`):** one
+  write ⇒ Δsignal_writes 1, Δeffect_runs 1, Δshaping_runs 1,
+  Δrestyles 0 (text change), Δlayout_passes 1 with
+  `nodes_visited == 2` (text+root), Δfragments_rebuilt 1,
+  Δframes 1, Δrebuilds 1. Same-value write ⇒ all zero, frame
+  `Clean`. 1000-node tree: one text change ⇒ visited 2,
+  fragments 1, reshapes 1 (the other 998 untouched). Benchmark
+  set+frame: **0.008 ms/iter release** (0.19 ms debug) over 200
+  iterations vs the <1 ms budget.
+- **Known wart (documented, accepted):** the reactive wake
+  callback fires under a short runtime borrow (`schedule_free`);
+  the platform callback only enqueues a proxy send and never
+  touches reactive state, so this is safe by construction. A
+  `display:none` root's subtree vanishing is by design (above).
+
+## M6 — input and interaction states (implemented)
+
+- **Synthetic injection = production dispatch.** `InputEvent`
+  (move/press/release/leave/key/text, logical px) goes through
+  `InputDispatcher::dispatch` from both tests and winit
+  (`rs-platform` translates `CursorMoved`/`MouseInput`/
+  `KeyboardInput`/`Ime::Commit`; `MouseInput` carries no position
+  in winit 0.30, so the last moved logical position is reused).
+  Coordinates: `physical_to_logical(physical, scale_factor)` —
+  2x test pins 200 physical = 100 logical.
+- **Hit testing.** Deepest element under the point, children
+  back-to-front ordered by (`z-index`, document order); skips
+  rect-less/`display:none` subtrees, disabled subtrees, and
+  `pointer-events: none` subtrees (documented simplification:
+  CSS would let a child opt back in with `auto`; RuSS inherits the
+  computed value, so `none` makes the whole subtree inert).
+  `overflow: hidden` ancestors thread a clip rect through the
+  recursion. Rects are absolute (composed at layout), so descent
+  checks each node's own rect. Scroll: `HitContext.scroll_offsets`
+  threaded now (always empty); transforms: `to_local` is identity
+  today, M7 replaces the body — call sites never change.
+- **Move coalescing.** `PointerMove` only records the position;
+  hit-testing runs once per frame (step 0) and once more after a
+  layout that moved things (step 4, so an element sliding under a
+  stationary cursor gains hover without a mouse move). A move
+  within the same hover target costs zero frames/restyles — the
+  test asserts `Clean`.
+- **Interaction restyle bounding.** Candidates = changed nodes +
+  their descendants, recomputed per-node via the shared
+  `compute_style_one` body (no drift vs whole-tree cascade).
+  `.btn:hover` restyles exactly 1 node; `.card:hover .title`
+  restyles the title only (counted in `interaction_changed`).
+  Color-only ⇒ zero layout passes. A press that also focuses is
+  still one node's delta. **Fixture-order lesson:** the test
+  initially put `.btn:active` before `.btn:focus` (equal
+  specificity ⇒ focus wins), which made release-after-press a
+  legitimate no-op and the expected Δ==1 wrong; CSS reordered,
+  `:active` last.
+- **Click & capture.** Press captures; release goes to the capture
+  target; `Click` fires iff capture == hit target. Release
+  outside ⇒ no click. Leave clears hover. Hover targets never
+  include disabled subtrees (a disabled button's label cannot be
+  hovered).
+- **Propagation.** Bubbling target→root, `stop_propagation()`
+  checked between ancestors, handler lists cloned (re-entrant
+  registration safe), each phase inside ONE `rs_reactive::batch`;
+  flush + frame happen in `Pipeline::frame`.
+- **Focus.** Tab/Shift-Tab in preorder over visible+focusable
+  (button/input/`tabindex>=0`, not disabled, not `display:none`),
+  wrapping. `:focus-visible` is its own flag (`focus_visible`):
+  keyboard Tab sets it, mouse press clears it — split from
+  `:focus`, which previously aliased it. Enter/Space on a focused
+  button bubble a `Click`. Clicking a non-focusable point blurs.
+  Hover/active/focus flags live in the arena interaction state,
+  so a stylesheet reload (which swaps only the style map) preserves
+  them by construction — tested.
+- **Text field (narrow, per spec).** An `input` element with a
+  text child registered via `Pipeline::bind_field(field,
+  Signal<String>)`. Caret/anchor are GRAPHEME indices
+  (`unicode-segmentation`): backspace/delete remove whole
+  clusters (ZWJ emoji, combining sequences — tested). Insert
+  replaces the selection; commit writes text child + bound signal
+  + bubbles `on_input`. Arrows collapse/extend selection;
+  Home/End = line bounds (Up=Home/Down=End, single-line field);
+  click places caret by shaped grapheme half-widths; drag extends
+  (captured moves dispatch immediately). External signal writes
+  sync back with caret clamped (`sync_from_signals`; equal writes
+  are suppressed by the signal, so typing echo is a no-op).
+- **Caret blink.** Phase derives from a pipeline clock advanced
+  only by the platform's 500 ms `WaitUntil` wake while a field is
+  focused (`blink_active`); blurred ⇒ clock frozen, no wakes,
+  idle stays 0%. Test: 20 ticks ⇒ exactly 20 flips/frames, 0
+  layouts; after blur, `advance_clock` reports no flips. (Fixed
+  during M6: the clock previously kept toggling the phase after
+  blur; it now returns early when no field is focused.)
+- **CSS cursor.** `cursor`/`pointer-events`/`z-index` are computed
+  fields (inherited where CSS says so; categorized Composite in
+  the restyle diff — they need a fresh hit-test, not layout).
+  `cursor_for_hover` resolves the hovered node's cursor (fields
+  default to `text`) and the platform applies it via
+  `Window::set_cursor` every draw.
+- **Session seam.** `rs_platform::Session { pipeline }` +
+  `rs::run_interactive(component, session)`; `rs-platform` now
+  depends on `rs-layout`. **Follow-up 5 decision:** the runtime-
+  crate split is deferred to just before M8 (macro target API),
+  not done piecemeal now; `rs-layout` exposing arena+pipeline+
+  input is the interim single surface, re-exported by `rs`.
+- **Panic strategy (follow-up 2).** The reactive core catches
+  panics via `catch_unwind`, which requires `panic = "unwind"`.
+  The workspace sets NO panic profile (verified: default unwind
+  in dev+release; reviewer's "workspace sets this" corrected —
+  nothing to find). Apps control their own profile, so CI now
+  fails if ANY `Cargo.toml` sets `panic = "abort"` (grep step,
+  probe-verified both ways), and this note + the README state the
+  requirement. Without unwind a handler panic kills the app
+  instead of marking the effect failed.
+
+### M6 follow-ups closed (reviewer's M5 list)
+
+- **(1) Font harness guard.** Every `text-*` fixture and
+  `word-widths.html` now writes a `FONT_NOT_LOADED` marker when
+  `document.fonts.check('<spec>')` is false for the exact spec it
+  loaded; `regen-chromium.sh` exits loudly on the marker.
+  Verified live: regen passes (19 cases) and `expected.json` is
+  byte-identical — Inter genuinely loaded, numbers unchanged.
+- **(3) Class-hole exact numbers.** `tests/acceptance.rs`
+  `class_hole_toggle_exact_numbers`: paint-only class ⇒ Δrestyles
+  1, Δlayout 0, Δframes 1; layout class ⇒ Δlayout 1; same classes
+  ⇒ `Clean`, all zero. This required two fixes: `bind_classes` no
+  longer marks layout-dirty unconditionally (the frame's category
+  diff owns it), and the class-hole restyle now marks paint dirty
+  per category so a paint-only toggle actually repaints (it
+  previously returned `Clean` — restyle consumed, nothing drawn).
+- **(4) Scaling 1k/10k/100k.** One text change: `nodes_visited`
+  stays 2 and reshapes/fragments stay exactly 1 per change at
+  every scale (structural guarantees hold). Wall-clock grows
+  LINEARLY with N — release: **0.52 ms @1k, 17.6 ms @10k,
+  248 ms @100k** per change. Cause: `PaintCache::paint` composes
+  the whole display list every frame (preorder walk + a glyph
+  `Vec` clone per text run). This is the known O(N) compose term:
+  fine at UI scale (≤1k nodes is sub-ms), a bottleneck only for
+  synthetic 100k trees. The cheap wins landed (fused frame()
+  preorder scans 3→1, reserved output, skipped no-op box keys);
+  an incremental display list (dirty-range recompose) is deferred
+  work, recorded in `deferred.md`, to revisit before the macro
+  generates large trees. The test asserts the structural numbers
+  hard and bounds the timing against the documented linear term.

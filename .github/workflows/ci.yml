@@ -1,0 +1,75 @@
+# RuSS CI (M4.1 reviewer item 4): the same three gates every milestone
+# report pastes, now automatic on push/PR. Pixel probe tests render
+# offscreen through wgpu; on GPU-less runners they take the forced
+# software-adapter path (AdapterPreference::Software probes) or skip
+# cleanly when no adapter exists at all.
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      # wgpu/Vulkan + X11/Wayland dev libs so the renderer + platform
+      # crates compile on the runner. mesa-vulkan-drivers provides
+      # Lavapipe (software Vulkan) for the offscreen pixel harness.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libvulkan-dev mesa-vulkan-drivers \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo clippy (hot-reload features)
+        run: cargo clippy --all-targets --features rs/hot-reload,rs-dev/hot-reload -- -D warnings
+
+      - name: cargo test (workspace)
+        run: cargo test --workspace
+
+      # Feature-gate proof in CI too: a release build of the public
+      # crate must never pull in notify (M4).
+      - name: Release tree must not contain notify
+        run: |
+          tree=$(cargo tree -p rs --release)
+          if echo "$tree" | grep -q "notify"; then
+            echo "::error::notify leaked into the release dependency tree"
+            echo "$tree" | grep notify
+            exit 1
+          fi
+          echo "OK: no notify in release tree of rs"
+
+      # Panic strategy (M5 follow-up 2 / M6): the reactive core
+      # catches handler/effect panics with catch_unwind, which only
+      # works under panic="unwind". Apps built on the framework own
+      # their release profile, so fail loudly if any Cargo.toml in
+      # the tree sets abort — silently, a handler panic would kill
+      # the whole app instead of marking the effect failed.
+      - name: No panic = "abort" in any release profile
+        run: |
+          if grep -rn 'panic\s*=\s*"abort"' --include="Cargo.toml" . ; then
+            echo "::error::panic=\"abort\" found — RuSS requires panic=\"unwind\" (reactive catch_unwind)"
+            exit 1
+          fi
+          echo "OK: no panic=abort anywhere (default unwind)"

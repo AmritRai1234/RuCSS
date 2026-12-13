@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<!-- DO NOT EDIT CSS NUMBERS BY HAND — regenerate expected.json with
+     tests-references/regen-chromium.sh. Text fixtures shape with the
+     SAME bundled Inter the Rust tests use (@font-face below). -->
+<html><head><style>
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+@font-face { font-family: Inter; src: url("../crates/rs-render/assets/fonts/Inter-Regular.ttf"); }
+
+.case{width:140px;font-size:16px;line-height:20px;font-family:Inter;color:#fff}
+</style></head><body>
+<div data-r="root" class="case"><span>the quick brown fox jumps over the lazy dog and runs far away</span></div>
+<pre id="out">pending</pre>
+<script>
+// Wait for the @font-face Inter to actually load before measuring:
+// measuring synchronously falls back to a system font (M4.2 bug —
+// every text fixture previously recorded fallback-font widths).
+document.fonts.load('16px Inter', 'thequickbrownfoxjumpsHelloWorld').then(() => {
+  if (!document.fonts.check('16px Inter')) document.getElementById('out').textContent = 'FONT_NOT_LOADED';
+  const r = document.querySelector('[data-r="root"]').getBoundingClientRect();
+  document.getElementById('out').textContent = JSON.stringify({root:[r.x,r.y,r.width,r.height]});
+});
+</script>
+</body></html>

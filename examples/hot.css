@@ -1,0 +1,33 @@
+/* RuSS M4 demo stylesheet — edit while rs-hot runs.
+   A color change restyles paint-only (zero layout passes);
+   a padding/width/font change relayouts. Break the syntax and
+   the error overlay appears; fix it and it disappears. */
+.card {
+    width: 420px;
+    padding: 24px;
+    background: #232946;
+    border-radius: 16px;
+    color: #fffffe;
+}
+.heading {
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 34px;
+    letter-spacing: 0.5px;
+    margin-bottom: 10px;
+}
+.body {
+    font-size: 16px;
+    line-height: 24px;
+    color: #b8c1ec;
+    margin-bottom: 16px;
+}
+.button {
+    font-size: 15px;
+    font-weight: 700;
+    background: #eebbc3;
+    color: #232946;
+    border-radius: 999px;
+    padding: 8px 20px;
+    text-align: center;
+}

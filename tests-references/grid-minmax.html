@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+/* rs-layout reference case: grid-minmax — DO NOT EDIT CSS BY HAND. The Rust test extracts this <style> block and the data-r tree. */
+.case{display:grid;grid-template-columns:minmax(80px, 1fr) 60px;grid-template-rows:30px;width:260px} .item{height:30px}
+</style></head>
+<body><div data-r="root" class="case"><div data-r="k0" class="item"></div><div data-r="k1" class="item"></div></div>
+<pre id="out">pending</pre>
+<script>
+addEventListener('load', () => {
+  const out = {};
+  document.querySelectorAll('[data-r]').forEach(el => {
+    const r = el.getBoundingClientRect();
+    out[el.dataset.r] = [r.x, r.y, r.width, r.height];
+  });
+  document.getElementById('out').textContent = JSON.stringify(out);
+});
+</script></body></html>

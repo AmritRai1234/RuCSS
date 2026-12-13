@@ -1,0 +1,24 @@
+[package]
+name = "rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS public crate: prelude + re-exports (spec §4)."
+
+[lints]
+workspace = true
+
+[features]
+# Spec §7: dev builds add file watching / hot reload (M4, M9). Off in release.
+hot-reload = ["rs-dev/hot-reload", "rs-macro/hot-reload"]
+
+[dependencies]
+rs-macro.workspace = true
+rs-reactive.workspace = true
+rs-style.workspace = true
+rs-layout.workspace = true
+rs-render.workspace = true
+rs-platform.workspace = true
+
+[target.'cfg(not(any()))'.dependencies]
+rs-dev = { workspace = true, optional = true }

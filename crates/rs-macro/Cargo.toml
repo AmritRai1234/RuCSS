@@ -1,0 +1,22 @@
+[package]
+name = "rs-macro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RuSS proc-macro crate: the component! macro (spec §7)."
+
+[lints]
+workspace = true
+
+[features]
+# Spec §7 "Dev vs release expansion": enables recording source paths/byte
+# ranges for hot reload (M9). Release expansions contain no dev code.
+hot-reload = []
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true

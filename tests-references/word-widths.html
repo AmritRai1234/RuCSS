@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><style>
+@font-face{font-family:Inter;src:url("../crates/rs-render/assets/fonts/Inter-Regular.ttf") format("truetype");font-weight:400}
+body{font-family:Inter;font-size:16px;margin:0}
+span{display:inline-block;white-space:nowrap}
+</style>
+<body><pre id="out"></pre><script>
+// MUST await the font load: measuring synchronously falls back to a
+// system font and records the wrong widths (the M4.1/M4.2 bug).
+const words=["the","quick","brown","fox","jumps","over","lazy","dog","and","runs","far","away","hello","world","RuSS","framework","repaint","i","W","m","ill","mim","WW"];
+document.fonts.load('16px Inter','thequickbrownfoxjumps').then(()=>{
+  if (!document.fonts.check('16px Inter')) document.getElementById('out').textContent = 'FONT_NOT_LOADED';
+  const out={};
+  for(const w of words){const s=document.createElement("span");s.textContent=w;document.body.appendChild(s);out[w]=s.getBoundingClientRect().width;s.remove();}
+  document.getElementById("out").textContent=JSON.stringify(out);
+});
+</script></body>
