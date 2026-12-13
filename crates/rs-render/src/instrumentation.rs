@@ -19,6 +19,15 @@ pub struct Counters {
     frames_drawn: u64,
     display_list_rebuilds: u64,
     layout_passes: u64,
+    /// GPU buffers recreated (vertex/instance/atlas capacity growth
+    /// only — never on a composite-only frame; M7 first task).
+    vertex_buffer_rebuilds: u64,
+    /// Bytes pushed to the GPU via `write_buffer` this frame's worth
+    /// is cumulative; tests diff it per frame.
+    bytes_uploaded: u64,
+    /// `write_buffer` calls for rect/text vertex data (changed-row
+    /// uploads). Uniform-buffer writes are not counted here.
+    buffer_uploads: u64,
 }
 
 impl Counters {
@@ -51,5 +60,29 @@ impl Counters {
 
     pub fn inc_layout_pass(&mut self) {
         self.layout_passes += 1;
+    }
+
+    /// GPU vertex/instance buffer (re)allocations.
+    pub fn vertex_buffer_rebuilds(&self) -> u64 {
+        self.vertex_buffer_rebuilds
+    }
+
+    /// Cumulative bytes uploaded to GPU vertex data buffers.
+    pub fn bytes_uploaded(&self) -> u64 {
+        self.bytes_uploaded
+    }
+
+    /// Changed-range `write_buffer` uploads of vertex data.
+    pub fn buffer_uploads(&self) -> u64 {
+        self.buffer_uploads
+    }
+
+    pub fn inc_vertex_rebuild(&mut self) {
+        self.vertex_buffer_rebuilds += 1;
+    }
+
+    pub fn note_upload(&mut self, bytes: u64) {
+        self.bytes_uploaded += bytes;
+        self.buffer_uploads += 1;
     }
 }

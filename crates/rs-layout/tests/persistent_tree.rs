@@ -110,7 +110,7 @@ fn assert_same(
 #[test]
 fn persistent_tree_matches_rebuild_on_initial_tree() {
     let (arena, _root) = initial_arena();
-    let (rules, w) = parse_stylesheet(CSS, "t.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "t.css");
     assert!(w.is_empty(), "{w:?}");
     let styles = compute_styles(&arena, &rules);
     let mut tree = LayoutTree::new(&arena, &styles);
@@ -127,7 +127,7 @@ fn persistent_tree_matches_rebuild_on_initial_tree() {
 /// default suite).
 fn fuzz_run(seed: u64, swap: bool) {
     let (mut arena, root) = initial_arena();
-    let (rules, w) = parse_stylesheet(CSS, "t.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "t.css");
     assert!(w.is_empty(), "{w:?}");
     let mut styles = compute_styles(&arena, &rules);
     let mut tree = LayoutTree::new(&arena, &styles);
@@ -312,7 +312,7 @@ fn one_text_change_in_big_tree_visits_only_changed_path() {
             target_text = Some(t);
         }
     }
-    let (rules, w) = parse_stylesheet(CSS, "t.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "t.css");
     assert!(w.is_empty(), "{w:?}");
     let styles = compute_styles(&arena, &rules);
     let mut tree = LayoutTree::new(&arena, &styles);
@@ -339,7 +339,7 @@ fn one_text_change_in_big_tree_visits_only_changed_path() {
 #[test]
 fn style_change_on_one_node_marks_only_that_path() {
     let (mut arena, root) = initial_arena();
-    let (rules, w) = parse_stylesheet(CSS, "t.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "t.css");
     assert!(w.is_empty(), "{w:?}");
     let mut styles = compute_styles(&arena, &rules);
     let mut tree = LayoutTree::new(&arena, &styles);

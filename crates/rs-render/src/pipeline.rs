@@ -31,44 +31,73 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
+// Location 0: unit-quad corner (vertex buffer, constant across
+// frames — never rebuilt). Locations 1..9: one RectInstance row.
 struct VsIn {
-    @location(0) pos: vec2<f32>,
+    @location(0) corner: vec2<f32>,
     @location(1) center: vec2<f32>,
     @location(2) half_size: vec2<f32>,
     @location(3) radius: f32,
     @location(4) border_width: f32,
     @location(5) fill: vec4<f32>,
     @location(6) border_color: vec4<f32>,
+    @location(7) m0: vec4<f32>,
+    @location(8) ef: vec2<f32>,
+    @location(9) clipch: vec4<f32>,
+    @location(10) clipr: vec2<f32>,
 };
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) logical_pos: vec2<f32>,
+    @location(0) local_pos: vec2<f32>,
     @location(1) center: vec2<f32>,
     @location(2) half_size: vec2<f32>,
     @location(3) radius: f32,
     @location(4) border_width: f32,
     @location(5) fill: vec4<f32>,
     @location(6) border_color: vec4<f32>,
+    @location(7) clip_r: vec4<f32>,
+    @location(8) aa: f32,
+    @location(9) clip_on: f32,
+    @location(10) world_pos: vec2<f32>,
 };
 
 @vertex
 fn vs(v: VsIn) -> VsOut {
     var o: VsOut;
-    // physical px -> NDC. Surface size is physical, positions physical.
+    // m packs [a,b,c,d, e,f, clip_r, clip_on] + clip_c/half in m1.
+    let local = v.center + v.corner * (v.half_size + vec2<f32>(2.0));
+    let rel = local - v.center;
+    let w2 = v.center + vec2<f32>(
+        v.m0.x * rel.x + v.m0.z * rel.y,
+        v.m0.y * rel.x + v.m0.w * rel.y,
+    ) + v.ef;
+    let phys = w2 * u.scale;
     let ndc = vec2<f32>(
-        2.0 * v.pos.x / u.surface_size.x - 1.0,
-        1.0 - 2.0 * v.pos.y / u.surface_size.y,
+        2.0 * phys.x / u.surface_size.x - 1.0,
+        1.0 - 2.0 * phys.y / u.surface_size.y,
     );
     o.clip = vec4<f32>(ndc, 0.0, 1.0);
-    // Logical position for the SDF: undo the compile-time scaling.
-    o.logical_pos = v.pos / u.scale;
+    // Fragments interpolate in LOCAL (untransformed) space: the SDF
+    // is exact under any affine, and the AA fringe only needs the
+    // matrix's max singular value (1 local unit -> that many world
+    // units -> times scale = physical px per local unit).
+    o.local_pos = local;
+    // (world pos recomputed in vs from w2 below)
+    let ms = max(
+        sqrt(v.m0.x * v.m0.x + v.m0.y * v.m0.y),
+        sqrt(v.m0.z * v.m0.z + v.m0.w * v.m0.w),
+    );
+    o.aa = 1.0 / max(u.scale * ms, 1e-4);
     o.center = v.center;
     o.half_size = v.half_size;
     o.radius = v.radius;
     o.border_width = v.border_width;
     o.fill = v.fill;
     o.border_color = v.border_color;
+    o.clip_r = vec4<f32>(v.clipch.xy, v.clipch.zw);
+    o.world_pos = w2;
+    o.clip_on = v.clipr.y;
     return o;
 }
 
@@ -80,10 +109,20 @@ fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs(v: VsOut) -> @location(0) vec4<f32> {
-    let p = v.logical_pos - v.center;
+    let p = v.local_pos - v.center;
     let d = sd_round_box(p, v.half_size, v.radius);
-    // ~1 physical pixel of AA fringe, expressed in logical units.
-    let aa = 1.0 / u.scale;
+    // ~1 physical pixel of AA fringe in local units (includes the
+    // composite matrix's scale: a 0.5x-scaled rect gets 2x fringe in
+    // local units, which is exactly 1 physical px on screen).
+    let aa = v.aa;
+    // Clip is a WORLD-space rect (overflow:hidden chain, transforms
+    // included at composition): outside it, coverage is 0.
+    if (v.clip_on > 0.5) {
+        let cp = abs(v.world_pos - v.clip_r.xy) - v.clip_r.zw;
+        if (max(cp.x, cp.y) > 0.0) {
+            return vec4<f32>(0.0);
+        }
+    }
     let coverage = 1.0 - smoothstep(-aa, aa, d);
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
@@ -114,9 +153,72 @@ pub struct RectPipeline {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    capacity: usize,
+    /// Constant unit quad (M7): created once, uploaded once, never
+    /// rebuilt. Composite-only frames touch only `instance_buffer`.
+    quad_buffer: wgpu::Buffer,
+    /// Persistent instance rows, kept between frames (grow-only).
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
 }
+
+/// Instance attribute layout for `RectInstance` (112 B rows):
+/// center@0, half_size@8, radius@16, border_width@20, fill@24,
+/// border_color@40, m@56..80, clip_c@80, clip_h@88, clip_r@96,
+/// clip_on@100 (see `RectInstance`).
+const INSTANCE_ATTRS: &[wgpu::VertexAttribute] = &[
+    wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 8,
+        shader_location: 2,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 16,
+        shader_location: 3,
+        format: wgpu::VertexFormat::Float32,
+    },
+    wgpu::VertexAttribute {
+        offset: 20,
+        shader_location: 4,
+        format: wgpu::VertexFormat::Float32,
+    },
+    wgpu::VertexAttribute {
+        offset: 24,
+        shader_location: 5,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 40,
+        shader_location: 6,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    // m = (a,b,c,d,@56) contiguous; then (e,f)@72 as loc8 vec2;
+    // clip_c/clip_h contiguous @80..96 as loc9 vec4; clip_r/on @96.
+    wgpu::VertexAttribute {
+        offset: 56,
+        shader_location: 7,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 72,
+        shader_location: 8,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 80,
+        shader_location: 9,
+        format: wgpu::VertexFormat::Float32x4,
+    },
+    wgpu::VertexAttribute {
+        offset: 96,
+        shader_location: 10,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+];
 
 impl RectPipeline {
     /// Build the pipeline for `format` (the surface's chosen format).
@@ -160,46 +262,14 @@ impl RectPipeline {
             bind_group_layouts: &[&bind_group_layout],
             push_constant_ranges: &[],
         });
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<crate::display_list::Vertex>() as u64,
+        let quad_layout = wgpu::VertexBufferLayout {
+            array_stride: 8,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 28,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            }],
         };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rs-rect-pipeline"),
@@ -207,7 +277,15 @@ impl RectPipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                buffers: &[vertex_layout],
+                buffers: &[
+                    quad_layout,
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<crate::display_list::RectInstance>()
+                            as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: INSTANCE_ATTRS,
+                    },
+                ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             primitive: wgpu::PrimitiveState {
@@ -238,8 +316,22 @@ impl RectPipeline {
             multiview: None,
             cache: None,
         });
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rs-rect-vertices"),
+        // Constant unit quad: uploaded once at construction, never
+        // touched again (the "zero vertex rebuilds" half of M7).
+        let quad_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rs-rect-quad"),
+            contents: bytemuck::bytes_of(&[
+                [-1.0f32, -1.0],
+                [1.0, -1.0],
+                [-1.0, 1.0],
+                [-1.0, 1.0],
+                [1.0, -1.0],
+                [1.0, 1.0],
+            ]),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rs-rect-instances"),
             size: 64 * 1024,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -248,38 +340,60 @@ impl RectPipeline {
             pipeline,
             uniform_buffer,
             bind_group,
-            vertex_buffer,
-            capacity: 64 * 1024,
+            quad_buffer,
+            instance_buffer,
+            instance_capacity: 64 * 1024,
         }
     }
 
-    /// Upload `vertices` (already scaled positions in physical px) and
-    /// draw them. Grows the scratch buffer geometrically when needed.
-    pub fn draw(
+    /// Draw `instances`, uploading ONLY the changed row range
+    /// `[first, first+rows.len())` starting at `first` of `rows`.
+    /// `first`/`rows` come from the renderer's row diff, so a
+    /// composite-only frame (1000 animated nodes) uploads exactly
+    /// the changed rows — the unit quad is never rebuilt.
+    /// `rebuilds` bumps when the instance buffer must grow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_instanced(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
-        vertices: &[crate::display_list::Vertex],
+        instances: &[crate::display_list::RectInstance],
+        first: usize,
+        rows: &[crate::display_list::RectInstance],
+        total: u32,
         surface_size: [f32; 2],
         scale: f32,
+        counters: &mut crate::instrumentation::Counters,
     ) {
-        if vertices.is_empty() {
+        if total == 0 {
             return;
         }
-        let needed = std::mem::size_of_val(vertices);
-        if needed > self.capacity {
-            let mut cap = self.capacity.max(64 * 1024);
+        let needed = total as usize * std::mem::size_of::<crate::display_list::RectInstance>();
+        if needed > self.instance_capacity {
+            let mut cap = self.instance_capacity.max(64 * 1024);
             while cap < needed {
                 cap *= 2;
             }
-            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rs-rect-vertices"),
+            self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rs-rect-instances"),
                 size: cap as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.capacity = cap;
+            self.instance_capacity = cap;
+            counters.inc_vertex_rebuild();
+            // Growth invalidates the whole buffer: re-upload present rows.
+            queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
+            counters.note_upload(size_of_val(instances) as u64);
+        } else if !rows.is_empty() {
+            let offset = first * size_of::<crate::display_list::RectInstance>();
+            queue.write_buffer(
+                &self.instance_buffer,
+                offset as u64,
+                bytemuck::cast_slice(rows),
+            );
+            counters.note_upload(size_of_val(rows) as u64);
         }
         queue.write_buffer(
             &self.uniform_buffer,
@@ -290,10 +404,10 @@ impl RectPipeline {
                 _pad: 0.0,
             }),
         );
-        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(vertices));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..vertices.len() as u32, 0..1);
+        pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        pass.draw(0..6, 0..total);
     }
 }

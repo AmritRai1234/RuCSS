@@ -291,13 +291,59 @@ pub struct HitContext<'a> {
     pub rects: &'a HashMap<NodeId, Rect>,
     /// Node -> scroll offset of its *content* (logical px).
     pub scroll_offsets: &'a HashMap<NodeId, (f32, f32)>,
+    /// Node -> world matrix (layout coords -> window coords) for
+    /// transformed nodes (M7). Absence = identity. The pipeline
+    /// fills this from the paint cache's last compose.
+    pub matrices: &'a HashMap<NodeId, rs_render::display_list::Affine2>,
 }
 
 /// Inverse-transform hook for M7 transforms: map a window point
 /// into a node's local space. Identity today (no transforms
 /// painted yet); M7 replaces the body, not the call sites.
-fn to_local(rect: Rect, scroll: (f32, f32), x: f32, y: f32) -> (f32, f32) {
-    (x - rect.x + scroll.0, y - rect.y + scroll.1)
+fn to_local(
+    rect: Rect,
+    scroll: (f32, f32),
+    matrix: Option<rs_render::display_list::Affine2>,
+    x: f32,
+    y: f32,
+) -> (f32, f32) {
+    // M7: undo the node's world transform first (a point over the
+    // scaled/rotated visual maps back into layout space), then the
+    // rect origin + scroll offset as before. A singular matrix
+    // (scale 0) has no inverse: the node is unhittable.
+    let (wx, wy) = match matrix {
+        Some(m) => match m.inverse() {
+            Some(inv) => inv.apply(x, y),
+            None => return (f32::NAN, f32::NAN),
+        },
+        None => (x, y),
+    };
+    (wx - rect.x + scroll.0, wy - rect.y + scroll.1)
+}
+
+fn aabb_of(rect: Rect, matrix: Option<rs_render::display_list::Affine2>) -> Rect {
+    let Some(m) = matrix else { return rect };
+    let corners = [
+        (rect.x, rect.y),
+        (rect.x + rect.width, rect.y),
+        (rect.x, rect.y + rect.height),
+        (rect.x + rect.width, rect.y + rect.height),
+    ];
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (cx, cy) in corners {
+        let (wx, wy) = m.apply(cx, cy);
+        min_x = min_x.min(wx);
+        max_x = max_x.max(wx);
+        min_y = min_y.min(wy);
+        max_y = max_y.max(wy);
+    }
+    Rect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    )
 }
 
 /// Hit-test `(x, y)` (logical window px) against the tree.
@@ -362,13 +408,17 @@ fn hit_node(
         return None;
     }
     let scroll = ctx.scroll_offsets.get(&id).copied().unwrap_or((0.0, 0.0));
-    let (lx, ly) = to_local(rect, scroll, x, y);
-    // This node's own clip for its children.
+    let matrix = ctx.matrices.get(&id).copied();
+    let (lx, ly) = to_local(rect, scroll, matrix, x, y);
+    // This node's own clip for its children (M7: the clip rect is
+    // the node's rect transformed into window space — for
+    // axis-aligned layouts that is the rect itself).
     let child_clip = if style.overflow_x == Overflow::Hidden || style.overflow_y == Overflow::Hidden
     {
+        let own = aabb_of(rect, matrix);
         Some(match clip {
-            Some(c) => intersect(c, rect),
-            None => rect,
+            Some(c) => intersect(c, own),
+            None => own,
         })
     } else {
         clip

@@ -167,7 +167,23 @@ pub struct ComputedStyle {
     pub scale: Option<String>,
     pub translate: Option<String>,
     pub rotate: Option<String>,
+    /// `transform-origin` raw text (default `50% 50%`, CSS).
+    pub transform_origin: Option<String>,
     pub transition: Option<String>,
+    /// Transition longhands (M7): raw text, comma lists allowed.
+    pub transition_property: Option<String>,
+    pub transition_duration: Option<String>,
+    pub transition_timing_function: Option<String>,
+    pub transition_delay: Option<String>,
+    /// Animation (M7): `animation` shorthand + longhands, raw text.
+    pub animation: Option<String>,
+    pub animation_name: Option<String>,
+    pub animation_duration: Option<String>,
+    pub animation_timing_function: Option<String>,
+    pub animation_delay: Option<String>,
+    pub animation_iteration_count: Option<String>,
+    pub animation_direction: Option<String>,
+    pub animation_fill_mode: Option<String>,
 
     /// Resolved custom properties (`--name` → token text), inherited.
     pub custom_properties: HashMap<String, String>,
@@ -273,7 +289,20 @@ impl Default for ComputedStyle {
             scale: None,
             translate: None,
             rotate: None,
+            transform_origin: None,
             transition: None,
+            transition_property: None,
+            transition_duration: None,
+            transition_timing_function: None,
+            transition_delay: None,
+            animation: None,
+            animation_name: None,
+            animation_duration: None,
+            animation_timing_function: None,
+            animation_delay: None,
+            animation_iteration_count: None,
+            animation_direction: None,
+            animation_fill_mode: None,
             custom_properties: HashMap::new(),
         }
     }
@@ -540,6 +569,19 @@ impl ComputedStyle {
             "translate" => self.translate = Some(v.to_string()),
             "rotate" => self.rotate = Some(v.to_string()),
             "transition" => self.transition = Some(v.to_string()),
+            "transform-origin" => self.transform_origin = Some(v.to_string()),
+            "transition-property" => self.transition_property = Some(v.to_string()),
+            "transition-duration" => self.transition_duration = Some(v.to_string()),
+            "transition-timing-function" => self.transition_timing_function = Some(v.to_string()),
+            "transition-delay" => self.transition_delay = Some(v.to_string()),
+            "animation" => self.animation = Some(v.to_string()),
+            "animation-name" => self.animation_name = Some(v.to_string()),
+            "animation-duration" => self.animation_duration = Some(v.to_string()),
+            "animation-timing-function" => self.animation_timing_function = Some(v.to_string()),
+            "animation-delay" => self.animation_delay = Some(v.to_string()),
+            "animation-iteration-count" => self.animation_iteration_count = Some(v.to_string()),
+            "animation-direction" => self.animation_direction = Some(v.to_string()),
+            "animation-fill-mode" => self.animation_fill_mode = Some(v.to_string()),
             _ => {
                 // Custom properties and accepted-but-uninterpreted
                 // properties are preserved by the cascade; unknown

@@ -202,7 +202,7 @@ fn chromium_reference_suite() {
                 let _ = arena.create(NodeKind::Text(text.clone()), Some(id));
             }
         }
-        let (rules, warnings) = parse_stylesheet(&fixture_css(&html), &format!("{name}.html"));
+        let (rules, warnings, _kf) = parse_stylesheet(&fixture_css(&html), &format!("{name}.html"));
         assert!(warnings.is_empty(), "{name} warnings: {warnings:?}");
         let styles = compute_styles(&arena, &rules);
         let laid = compute_layout(

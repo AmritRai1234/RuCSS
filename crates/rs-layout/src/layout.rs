@@ -541,7 +541,7 @@ mod tests {
         }
         let css =
             ".card{display:flex;gap:12px;padding:16px;width:400px} .item{width:100px;height:40px}";
-        let (rules, warnings) = parse_stylesheet(css, "ref.css");
+        let (rules, warnings, _kf) = parse_stylesheet(css, "ref.css");
         assert!(warnings.is_empty(), "{warnings:?}");
         let styles = compute_styles(&a, &rules);
         (a, styles, root, items)
@@ -575,7 +575,7 @@ mod tests {
         let root = a.create(NodeKind::element("div").with_classes(&["col"]), None);
         let kid = a.create(NodeKind::element("div").with_classes(&["kid"]), Some(root));
         let css = ".col{display:flex;flex-direction:column;justify-content:center;width:200px;height:200px} .kid{width:50px;height:50px}";
-        let (rules, w) = parse_stylesheet(css, "t.css");
+        let (rules, w, _kf) = parse_stylesheet(css, "t.css");
         assert!(w.is_empty(), "{w:?}");
         let styles = compute_styles(&a, &rules);
         let out = compute_layout(&a, &styles, &mut TextEngine::new(), (800.0, 600.0));

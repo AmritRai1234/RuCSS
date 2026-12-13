@@ -2184,6 +2184,7 @@ dependencies = [
  "rs-style",
  "taffy",
  "unicode-segmentation",
+ "wgpu",
 ]
 
 [[package]]

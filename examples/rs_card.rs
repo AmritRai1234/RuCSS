@@ -68,6 +68,8 @@ fn card_scene(w: f32, h: f32, _engine: &mut rs::render::text::TextEngine) -> Vec
                 border_color: srgb((0x4f, 0x46, 0xe5)),
                 border_width: 2.0,
             },
+            matrix: rs::render::Affine2::IDENTITY,
+            clip: None,
         },
         DrawCmd::RoundedRect {
             x: bx,
@@ -80,6 +82,8 @@ fn card_scene(w: f32, h: f32, _engine: &mut rs::render::text::TextEngine) -> Vec
                 border_color: [0.0, 0.0, 0.0, 0.0],
                 border_width: 0.0,
             },
+            matrix: rs::render::Affine2::IDENTITY,
+            clip: None,
         },
     ]
 }

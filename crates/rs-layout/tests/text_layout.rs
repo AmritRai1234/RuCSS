@@ -32,7 +32,7 @@ fn block_with_text(
     let mut a = NodeArena::new();
     let root = a.create(NodeKind::element("div").with_classes(&["case"]), None);
     let label = a.create(NodeKind::Text(text.to_string()), Some(root));
-    let (rules, w) = parse_stylesheet(css, "text.css");
+    let (rules, w, _kf) = parse_stylesheet(css, "text.css");
     assert!(w.is_empty(), "{w:?}");
     let styles = compute_styles(&a, &rules);
     (a, styles, root, label)
@@ -116,7 +116,7 @@ fn font_weight_and_letter_spacing_widen_text() {
                .plain{font-size:16px} \
                .bold{font-size:16px;font-weight:700} \
                .spaced{font-size:16px;letter-spacing:3px}";
-    let (rules, w) = parse_stylesheet(css, "w.css");
+    let (rules, w, _kf) = parse_stylesheet(css, "w.css");
     assert!(w.is_empty(), "{w:?}");
     let styles = compute_styles(&a, &rules);
     let mut engine = LayoutTextEngine::new();

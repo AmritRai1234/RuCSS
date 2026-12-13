@@ -82,7 +82,7 @@ fn build() -> Built {
         Some(root),
     );
     a.create(NodeKind::Text("hi".into()), Some(field));
-    let (rules, _w) = parse_stylesheet(CSS, "test.css");
+    let (rules, _w, _kf) = parse_stylesheet(CSS, "test.css");
     let mut pipe = Pipeline::new(a, rules);
     let (outcome, _) = pipe.frame((800.0, 600.0));
     assert_eq!(outcome, FrameOutcome::Drew);
@@ -605,7 +605,7 @@ fn hit_testing_clip_pointer_events_and_display_none() {
 .nope { pointer-events: none; width: 50px; height: 50px; background: #ef4444; }
 .hidden { display: none; width: 80px; height: 80px; }
 "#;
-    let (rules, _w) = parse_stylesheet(css, "hit.css");
+    let (rules, _w, _kf) = parse_stylesheet(css, "hit.css");
     let mut pipe = Pipeline::new(a, rules);
     pipe.frame((800.0, 600.0));
 
@@ -642,7 +642,7 @@ fn hover_survives_reload_styles() {
         ".root{width:300px} .btn{background:#111111;padding:10px} .btn:hover{background:#222222}";
     let css2 =
         ".root{width:300px} .btn{background:#333333;padding:10px} .btn:hover{background:#444444}";
-    let (r1, _) = parse_stylesheet(css1, "a.css");
+    let (r1, _, _kf) = parse_stylesheet(css1, "a.css");
     let mut pipe = Pipeline::new(a, r1);
     pipe.frame((800.0, 600.0));
     let (bx, by, bw, bh) = pipe.rect_of(btn);
@@ -655,7 +655,7 @@ fn hover_survives_reload_styles() {
         let ar = pipe.arena_ref();
         assert!(ar.get(btn).unwrap().interaction.hovered);
     }
-    let (r2, _) = parse_stylesheet(css2, "b.css");
+    let (r2, _, _kf) = parse_stylesheet(css2, "b.css");
     pipe.reload_styles(r2);
     pipe.frame((800.0, 600.0));
     let ar = pipe.arena_ref();
@@ -671,7 +671,7 @@ fn hover_survives_reload_styles() {
     });
     pipe.frame((800.0, 600.0));
     assert_eq!(pipe.input.focused(), Some(btn));
-    let (r3, _) = parse_stylesheet(css1, "a.css");
+    let (r3, _, _kf) = parse_stylesheet(css1, "a.css");
     pipe.reload_styles(r3);
     pipe.frame((800.0, 600.0));
     assert_eq!(pipe.input.focused(), Some(btn), "focus survives reload");
@@ -711,7 +711,7 @@ fn pointer_events_and_disabled_skip_whole_subtrees() {
 .auto { pointer-events: auto; width: 80px; height: 40px; background: #22aa66; }
 .disbox { width: 120px; height: 80px; background: #333333; }
 "#;
-    let (rules, w) = parse_stylesheet(css, "subtree.css");
+    let (rules, w, _kf) = parse_stylesheet(css, "subtree.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     pipe.frame((800.0, 600.0));
@@ -792,7 +792,7 @@ fn cursor_value_for_hovered_node() {
         let na = a.create(NodeKind::element("div").with_classes(&["na"]), Some(root));
         let css = ".root{width:300px;height:200px} \
                    .na{cursor:not-allowed;width:100px;height:50px}";
-        let (rules, _) = parse_stylesheet(css, "na.css");
+        let (rules, _, _kf) = parse_stylesheet(css, "na.css");
         let mut p2 = Pipeline::new(a, rules);
         p2.frame((800.0, 600.0));
         let (x, y, w2, h2) = p2.rect_of(na);

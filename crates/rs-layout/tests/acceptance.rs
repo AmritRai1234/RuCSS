@@ -41,7 +41,7 @@ fn one_click_exact_numbers() {
     let _guard = rs_reactive::install_runtime();
     rs_reactive::set_defer_flush(false);
     let (arena, root, text, btn) = counter_tree(0);
-    let (rules, w) = parse_stylesheet(CSS, "acceptance.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "acceptance.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(arena, rules);
     let count = rs_reactive::Signal::new(0i32);
@@ -161,7 +161,7 @@ fn thousand_static_nodes_untouched() {
         }
     }
     let dynamic = last_text.unwrap();
-    let (rules, w) = parse_stylesheet(CSS, "acceptance.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "acceptance.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let sig = rs_reactive::Signal::new("hello".to_string());
@@ -200,7 +200,7 @@ fn parent_move_rebuilds_zero_fragments() {
     let mut a = NodeArena::new();
     let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
     let text = a.create(NodeKind::Text("movable".to_string()), Some(root));
-    let (rules, w) = parse_stylesheet(CSS, "acceptance.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "acceptance.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let (outcome, _) = pipe.frame((280.0, 400.0));
@@ -220,7 +220,7 @@ fn benchmark_signal_to_display_list() {
     let _guard = rs_reactive::install_runtime();
     rs_reactive::set_defer_flush(false);
     let (arena, _root, text, _btn) = counter_tree(0);
-    let (rules, w) = parse_stylesheet(CSS, "acceptance.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "acceptance.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(arena, rules);
     let count = rs_reactive::Signal::new(0i32);
@@ -267,7 +267,7 @@ fn class_hole_toggle_exact_numbers() {
         Some(root),
     );
     a.create(NodeKind::Text("Go".into()), Some(btn));
-    let (rules, w) = parse_stylesheet(css, "class-hole.css");
+    let (rules, w, _kf) = parse_stylesheet(css, "class-hole.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let classes = rs_reactive::Signal::new(vec!["btn".to_string()]);
@@ -348,7 +348,7 @@ fn scaling_structural_flat_1k() {
             dynamic = t;
         }
     }
-    let (rules, w) = parse_stylesheet(CSS, "scaling.css");
+    let (rules, w, _kf) = parse_stylesheet(CSS, "scaling.css");
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let sig = rs_reactive::Signal::new("hello".to_string());
@@ -396,6 +396,11 @@ fn scaling_structural_flat_1k() {
 ///
 /// Per-change cost at 1k/10k/100k nodes. Measured M6.1 (release):
 /// 0.032 / 0.249 / 7.73 ms — vs pre-M6.1 0.52 / 17.6 / 248 ms.
+/// M7 re-measure: 0.042 / 0.361 / 11.4 ms. The M7 splice initially
+/// regressed 100k to ~30 ms (two hash probes/node + a parent walk
+/// for depth); fixed by caching `clips_children` on the chunk,
+/// gating override probes on a non-empty map, and tracking depth
+/// from preorder shape — structural counters never moved.
 /// Structural work is flat (visited 2, reshapes 1, fragments 1,
 /// composes 1 per change at every scale — see the fast test
 /// above). The residual linear term is constructing the returned
@@ -419,7 +424,7 @@ fn scaling_wallclock_1k_10k_100k() {
                 dynamic = t;
             }
         }
-        let (rules, w) = parse_stylesheet(CSS, "scaling.css");
+        let (rules, w, _kf) = parse_stylesheet(CSS, "scaling.css");
         assert!(w.is_empty(), "{w:?}");
         let mut pipe = Pipeline::new(a, rules);
         let sig = rs_reactive::Signal::new("hello".to_string());
@@ -460,7 +465,7 @@ fn scaling_wallclock_1k_10k_100k() {
         );
         assert!(
             per_ms < bound_ms,
-            "n={n}: {per_ms:.3} ms/change (bound {bound_ms} ms; M6.1              measured ~0.03/0.25/7.7 ms at 1k/10k/100k — a failure              here means the whole-tree recompose regressed)"
+            "n={n}: {per_ms:.3} ms/change (bound {bound_ms} ms; M7 measured ~0.04/0.36/11.4 ms at 1k/10k/100k — a failure              here means the whole-tree recompose regressed)"
         );
     }
 }

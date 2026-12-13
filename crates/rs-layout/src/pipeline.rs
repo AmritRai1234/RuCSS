@@ -35,11 +35,12 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rs_reactive::Signal;
-use rs_render::display_list::DrawCmd;
+use rs_render::display_list::{Affine2, DrawCmd};
 use rs_render::instrumentation::Counters;
 use rs_render::text::TextEngine;
-use rs_style::{ComputedStyle, StyleRuleOwned};
+use rs_style::{ComputedStyle, KeyframesRule, StyleRuleOwned};
 
+use crate::anim::{AnimEngine, AnimValue, PropCategory};
 use crate::cascade::{compute_style_one, compute_styles};
 use crate::input::{HitContext, InputDispatcher, InputEvent};
 use crate::node::{NodeArena, NodeId};
@@ -114,6 +115,33 @@ pub struct Pipeline {
     /// AFTER this frame's layout (deferred to the next frame, as
     /// before — but now the frame composes once, before restyle).
     pending_layout: HashSet<NodeId>,
+    // ---- M7 animation state ----
+    /// Animation engine (transitions + keyframe animations).
+    /// Overrides are NEVER written into `styles` — the pristine
+    /// cascade map stays the diff source; layout/paint overrides
+    /// patch a per-frame effective map instead.
+    anim: AnimEngine,
+    /// `@keyframes` rules from the current stylesheet (M7).
+    keyframes: Vec<KeyframesRule>,
+    /// Overrides sampled by the most recent tick (this frame's
+    /// values while `frame()` composes). Consumed by paint
+    /// splice (composite) and the layout/paint patch below.
+    anim_overrides: HashMap<NodeId, HashMap<String, AnimValue>>,
+    /// Pristine (un-overridden) computed styles. `styles` holds
+    /// each frame's EFFECTIVE map (pristine + layout/paint
+    /// overrides patched); every restyle diff reads/writes this
+    /// one so an animated value can never masquerade as a
+    /// computed change (phantom transition, broken snap).
+    base_styles: HashMap<NodeId, ComputedStyle>,
+    /// Nodes whose keyframe animation still needs a (re)sync once
+    /// their rect is current (mount, insert, animation-declaration
+    /// change, reload), mapped to the animation name they had
+    /// BEFORE the change (`None` = fresh/forced sync). The engine
+    /// keeps a running animation alive when the name is unchanged,
+    /// so a sync triggered by layout timing alone (structural
+    /// frames queue every node) never restarts a spinner.
+    /// Consumed after layout in `frame()`.
+    anim_sync_pending: HashMap<NodeId, Option<String>>,
 }
 
 impl Pipeline {
@@ -123,6 +151,7 @@ impl Pipeline {
     pub fn new(arena: NodeArena, rules: Vec<StyleRuleOwned>) -> Self {
         let styles = compute_styles(&arena, &rules);
         let tree = LayoutTree::new(&arena, &styles);
+        let base_styles = styles.clone();
         Self {
             arena: Rc::new(RefCell::new(arena)),
             restyle_needed: Rc::new(RefCell::new(false)),
@@ -150,6 +179,216 @@ impl Pipeline {
             structural_gen: 0,
             order_gen: u64::MAX,
             pending_layout: HashSet::new(),
+            anim: AnimEngine::new(),
+            keyframes: Vec::new(),
+            anim_overrides: HashMap::new(),
+            base_styles,
+            anim_sync_pending: HashMap::new(),
+        }
+    }
+
+    /// Install `@keyframes` rules (from `parse_stylesheet`'s third
+    /// return) and sync keyframe animations for every styled node
+    /// once rects exist (deferred to the first frame if none yet).
+    pub fn set_keyframes(&mut self, keyframes: Vec<KeyframesRule>) {
+        self.keyframes = keyframes;
+        for id in self.base_styles.keys().copied().collect::<Vec<_>>() {
+            self.anim_sync_pending.entry(id).or_insert(None);
+        }
+    }
+
+    /// Manual reduced-motion flag (M7 — winit 0.30 exposes no OS
+    /// setting). Turning it on stops every running animation;
+    /// styles already carry end values, so the next frame shows
+    /// the final state. Turning it off re-arms transitions for
+    /// future changes (running keyframes re-sync on next frame).
+    pub fn set_reduced_motion(&mut self, on: bool) {
+        self.anim.set_reduced_motion(on);
+        if on {
+            // Stop the engines but keep `anim_overrides` (see
+            // `reload_styles`): the next frame's tick sees the
+            // overrides vanish and restores pristine values.
+            // Then queue syncs so keyframe animations re-record
+            // at their end state — the keyframe end is generally
+            // NOT the computed value, so dropping the override
+            // without re-syncing would lose it entirely.
+            self.anim.stop_all();
+            for id in self.base_styles.keys().copied().collect::<Vec<_>>() {
+                self.anim_sync_pending.entry(id).or_insert(None);
+            }
+        } else {
+            for id in self.base_styles.keys().copied().collect::<Vec<_>>() {
+                self.anim_sync_pending.entry(id).or_insert(None);
+            }
+        }
+    }
+
+    /// True while any transition/keyframe animation still has
+    /// unfinished work at the current clock. Finished
+    /// forwards-fill keyframe animations keep applying their end
+    /// values (the tick returns them every frame) but hold no
+    /// frames hostage — the platform goes back to
+    /// `ControlFlow::Wait` once nothing is unfinished.
+    /// (the platform requests redraws at vsync while this holds,
+    /// and goes back to `ControlFlow::Wait` when it clears).
+    pub fn animations_active(&self) -> bool {
+        self.anim.is_active_at(self.clock_ms)
+    }
+
+    /// Live animation count (transitions + keyframe animations) —
+    /// the node-removal leak check.
+    pub fn live_animations(&self) -> usize {
+        self.anim.live_count()
+    }
+
+    /// Current interpolated value of `prop` on `node` from the
+    /// last tick (tests + interruption sampling). `None` when the
+    /// property is not animating.
+    pub fn animated_value(&self, node: NodeId, prop: &str) -> Option<AnimValue> {
+        self.anim_overrides
+            .get(&node)
+            .and_then(|m| m.get(prop).cloned())
+    }
+
+    /// Advance the animation clock by `dt_ms` (M7): always moves
+    /// `clock_ms`, so transitions/keyframes progress even with no
+    /// focused field; the caret blink phase/non-wake rules are
+    /// unchanged (`advance_clock` becomes this plus the blink
+    /// gate for the platform's timer path — both share
+    /// `advance_time_inner`).
+    pub fn advance_time(&mut self, dt_ms: u64) -> bool {
+        self.advance_time_inner(dt_ms)
+    }
+
+    /// Deterministic clock set for stepped tests (M7): sets
+    /// `clock_ms` absolutely and recomputes the blink phase.
+    pub fn set_clock_ms(&mut self, ms: u64) {
+        let dt = ms.saturating_sub(self.clock_ms);
+        self.clock_ms = ms;
+        let on = (self.clock_ms / 500).is_multiple_of(2);
+        if on != self.caret_on {
+            self.caret_on = on;
+            if let Some(f) = self.input.focused()
+                && let Some(st) = self.input.field_mut(f)
+            {
+                st.caret_visible = on;
+            }
+        }
+        let _ = dt;
+    }
+
+    fn advance_time_inner(&mut self, dt_ms: u64) -> bool {
+        self.clock_ms += dt_ms;
+        let on = (self.clock_ms / 500).is_multiple_of(2);
+        if on == self.caret_on {
+            return false;
+        }
+        self.caret_on = on;
+        if let Some(f) = self.input.focused()
+            && let Some(st) = self.input.field_mut(f)
+        {
+            st.caret_visible = on;
+        }
+        if let Some(f) = self.input.focused()
+            && !self.input.dirty_fields.contains(&f)
+        {
+            self.input.dirty_fields.push(f);
+        }
+        true
+    }
+
+    /// Rect for animation endpoint capture (zeros pre-layout).
+    fn rect_or_zero(&self, id: NodeId) -> crate::Rect {
+        self.last_rects.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Start transitions for one restyle (old -> new pristine
+    /// styles), sampling any live override as the interruption
+    /// source. No-op under reduced motion (engine-side).
+    fn start_transitions(&mut self, id: NodeId, old: &ComputedStyle, new: &ComputedStyle) {
+        let rect = self.rect_or_zero(id);
+        let now = self.clock_ms;
+        let current = self.anim_overrides.get(&id).cloned().unwrap_or_default();
+        self.anim
+            .start_transitions_for(id, old, new, rect, now, &current);
+    }
+
+    /// Queue keyframe (re)sync when the animation declaration of
+    /// `old -> new` changed (name or any longhand), or the node is
+    /// fresh. The actual sync runs after layout in `frame()` —
+    /// endpoints need current rects.
+    fn maybe_queue_anim_sync(
+        &mut self,
+        id: NodeId,
+        old: Option<&ComputedStyle>,
+        new: &ComputedStyle,
+    ) {
+        let changed = match old {
+            None => true,
+            Some(o) => {
+                crate::anim::animation_name_of(o) != crate::anim::animation_name_of(new)
+                    || o.animation != new.animation
+                    || o.animation_name != new.animation_name
+                    || o.animation_duration != new.animation_duration
+                    || o.animation_timing_function != new.animation_timing_function
+                    || o.animation_delay != new.animation_delay
+                    || o.animation_iteration_count != new.animation_iteration_count
+                    || o.animation_direction != new.animation_direction
+                    || o.animation_fill_mode != new.animation_fill_mode
+            }
+        };
+        if changed {
+            // Remember the name in force before this change so
+            // the engine's sync can tell "restart" (name changed)
+            // from "keep running" (only timing/longhands moved,
+            // or a structural frame re-queued the sync).
+            let previous_name = old.and_then(crate::anim::animation_name_of);
+            self.anim_sync_pending
+                .entry(id)
+                .or_insert_with(|| previous_name);
+        }
+    }
+
+    /// Restore the effective style map to pristine (pre-override)
+    /// values, then push pristine styles into the persistent tree
+    /// for nodes an override had patched. Called at frame start
+    /// when the previous frame's overrides landed on `styles`.
+    /// Returns true if anything needed restoring (tree styles were
+    /// touched — the caller treats the affected nodes as
+    /// layout-dirty so the restore is itself correct).
+    fn restore_base_styles(
+        &mut self,
+        prev_overrides: &HashMap<NodeId, HashMap<String, AnimValue>>,
+    ) -> HashSet<NodeId> {
+        let mut restored = HashSet::new();
+        for id in prev_overrides.keys() {
+            // Compare without cloning (restore runs per frame while
+            // animations fly; cloning 1000 styles just to compare was
+            // most of the tick cost).
+            let differs = match (self.base_styles.get(id), self.styles.get(id)) {
+                (Some(base), Some(cur)) => base != cur,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if differs && let Some(base) = self.base_styles.get(id).cloned() {
+                self.tree.set_style(*id, &base);
+                self.styles.insert(*id, base);
+                restored.insert(*id);
+            }
+        }
+        restored
+    }
+
+    /// After a restyle changed pristine styles, refresh the
+    /// effective map entries for nodes that had live overrides
+    /// last frame: restore pristine (so `styles` reflects the new
+    /// computed values), then re-patch this frame's overrides in
+    /// `apply_anim_overrides`.
+    fn refresh_effective_for_changed(&mut self, changed: &HashSet<NodeId>) {
+        for id in changed {
+            if let Some(base) = self.base_styles.get(id).cloned() {
+                self.styles.insert(*id, base);
+            }
         }
     }
 
@@ -184,6 +423,7 @@ impl Pipeline {
         let ctx = HitContext {
             rects: &self.last_rects,
             scroll_offsets: &self.scroll_offsets,
+            matrices: self.paint.world_matrices(),
         };
         crate::input::hit_test(&a, &self.styles, &ctx, x, y)
     }
@@ -203,6 +443,13 @@ impl Pipeline {
 
     pub fn paint_cache(&self) -> &PaintCache {
         &self.paint
+    }
+
+    /// World (layout→window) matrices published by the last
+    /// compose, for nodes with a non-identity effective transform
+    /// (M7 hit-testing + tests). Absence = identity.
+    pub fn world_matrices(&self) -> &HashMap<NodeId, Affine2> {
+        self.paint.world_matrices()
     }
 
     /// Announce a structural change (insert / remove / reparent /
@@ -279,6 +526,24 @@ impl Pipeline {
     /// the new styles into the persistent tree. Layout panels of
     /// changed nodes are marked dirty in the tree; paint-only
     /// changes cost zero layout passes.
+    /// Reload with keyframes (M7): like [`Self::reload_styles`]
+    /// but also replaces the `@keyframes` set. Animations re-sync
+    /// against the new rules on the next frame (force — same
+    /// name, new stops must restart).
+    pub fn reload_styles_with_keyframes(
+        &mut self,
+        rules: Vec<StyleRuleOwned>,
+        keyframes: Vec<KeyframesRule>,
+    ) {
+        self.keyframes = keyframes;
+        self.reload_styles(rules);
+        // Force: same name but new @keyframes stops must restart
+        // (overrides any previous_name a queued entry holds).
+        for id in self.base_styles.keys().copied().collect::<Vec<_>>() {
+            self.anim_sync_pending.insert(id, None);
+        }
+    }
+
     pub fn reload_styles(&mut self, rules: Vec<StyleRuleOwned>) {
         // Diff + arena dirty flags via the M4 restyler. The old
         // map is borrowed immutably through the call (apply_styles
@@ -291,12 +556,30 @@ impl Pipeline {
             let mut a = self.arena.borrow_mut();
             crate::restyle::apply_styles(&mut a, &self.styles, &rules)
         };
+        // M7 reload semantics: transitions SNAP (no animation on
+        // reload — the M4 decision, kept). Running transitions are
+        // dropped; keyframe animations re-sync against the new
+        // rules (queued in `reload_styles_with_keyframes` / below
+        // when the name changed). The style map already carries
+        // end values, so the snap needs no further work.
+        //
+        // `anim_overrides` is deliberately NOT cleared here: it
+        // holds last frame's composed values, and the frame tick
+        // treats transitions between that map and the (now empty)
+        // tick result as "overrides vanished" — restoring pristine
+        // styles and dirty-painting the affected nodes so the snap
+        // frame actually redraws the new end values instead of
+        // keeping the last mid-flight pixels. Clearing it here
+        // would make the tick see no transition and return Clean
+        // over a stale image. (Same reasoning in
+        // `set_reduced_motion`.)
+        self.anim.stop_all();
         self.rules = rules;
         self.restyles += 1;
         let mut display_flipped = false;
         {
             for (id, ns) in &new_styles {
-                if let Some(old) = self.styles.get(id) {
+                if let Some(old) = self.base_styles.get(id) {
                     if old == ns {
                         continue;
                     }
@@ -326,11 +609,38 @@ impl Pipeline {
         if display_flipped {
             self.mark_structural();
         }
+        let changed: HashSet<NodeId> = new_styles
+            .iter()
+            .filter(|(id, ns)| self.base_styles.get(*id) != Some(*ns))
+            .map(|(id, _)| *id)
+            .collect();
         for (id, ns) in &new_styles {
             if self.styles.get(id) != Some(ns) {
                 self.tree.set_style(*id, ns);
             }
         }
+        // Diff against PRISTINE styles (M7): `styles` may hold
+        // last frame's effective (overridden) values.
+        for id in &changed {
+            if let (Some(old), Some(ns)) = (
+                self.base_styles.get(id).cloned(),
+                new_styles.get(id).cloned(),
+            ) {
+                self.maybe_queue_anim_sync(*id, Some(&old), &ns);
+            }
+        }
+        let stale: Vec<NodeId> = self
+            .base_styles
+            .keys()
+            .filter(|id| !new_styles.contains_key(id))
+            .copied()
+            .collect();
+        for id in &stale {
+            self.base_styles.remove(id);
+            self.styles.remove(id);
+        }
+        self.base_styles = new_styles.clone();
+        self.refresh_effective_for_changed(&changed);
         self.styles = new_styles;
     }
 
@@ -404,17 +714,23 @@ impl Pipeline {
                 let a = self.arena.borrow();
                 a.get(id)
                     .and_then(|n| n.parent)
-                    .and_then(|par| self.styles.get(&par))
+                    .and_then(|par| self.base_styles.get(&par))
                     .cloned()
             };
             let new_style = {
                 let a = self.arena.borrow();
                 compute_style_one(&a, &self.rules, id, parent_style.as_ref())
             };
-            let old_style = self.styles.get(&id).cloned();
+            let old_style = self.base_styles.get(&id).cloned();
             if old_style.as_ref() == Some(&new_style) {
                 continue;
             }
+            // M7: transitions start from the pristine diff
+            // (interruption samples the live override inside).
+            if let Some(old) = &old_style {
+                self.start_transitions(id, old, &new_style);
+            }
+            self.maybe_queue_anim_sync(id, old_style.as_ref(), &new_style);
             changed_count += 1;
             match (old_style.as_ref(), &new_style) {
                 (Some(old), _) => {
@@ -440,7 +756,8 @@ impl Pipeline {
                 }
             }
             self.tree.set_style(id, &new_style);
-            self.styles.insert(id, new_style);
+            self.styles.insert(id, new_style.clone());
+            self.base_styles.insert(id, new_style);
         }
         (changed_count, needs_layout)
     }
@@ -478,6 +795,7 @@ impl Pipeline {
         let ctx = HitContext {
             rects: &self.last_rects,
             scroll_offsets: &self.scroll_offsets,
+            matrices: self.paint.world_matrices(),
         };
         let changed =
             self.input
@@ -498,26 +816,14 @@ impl Pipeline {
         // calls this from its timer while `input.blink_active()`,
         // and the clock does not advance while blurred, so a
         // refocused field resumes mid-phase instead of jumping.
-        if !self.input.blink_active() {
+        // M7: when animations are live the platform advances via
+        // `advance_time` instead (blink still toggles through the
+        // shared inner), so this gate only guards the pure-blink
+        // timer path.
+        if !self.input.blink_active() && !self.anim.is_active_at(self.clock_ms) {
             return false;
         }
-        self.clock_ms += dt_ms;
-        let on = (self.clock_ms / 500).is_multiple_of(2);
-        if on == self.caret_on {
-            return false;
-        }
-        self.caret_on = on;
-        if let Some(f) = self.input.focused()
-            && let Some(st) = self.input.field_mut(f)
-        {
-            st.caret_visible = on;
-        }
-        if let Some(f) = self.input.focused()
-            && !self.input.dirty_fields.contains(&f)
-        {
-            self.input.dirty_fields.push(f);
-        }
-        true
+        self.advance_time_inner(dt_ms)
     }
 
     /// One frame. Order (M6): flush reactive effects → coalesced
@@ -545,6 +851,7 @@ impl Pipeline {
             let ctx = HitContext {
                 rects: &self.last_rects,
                 scroll_offsets: &self.scroll_offsets,
+                matrices: self.paint.world_matrices(),
             };
             let ch = self.input.update_hover(&mut a, &self.styles, &ctx);
             interaction.extend(ch);
@@ -569,14 +876,23 @@ impl Pipeline {
             };
             let mut display_flipped = false;
             let mut any_layout = false;
+            let mut changed_hole: HashSet<NodeId> = HashSet::new();
             for (id, ns) in &new_styles {
-                match self.styles.get(id) {
+                match self.base_styles.get(id) {
                     Some(os) if os == ns => continue,
                     Some(os) => {
+                        changed_hole.insert(*id);
+                        // M7: a class-driven computed change is a
+                        // runtime change — transitions start here
+                        // (interruption samples live overrides).
+                        let old_owned = os.clone();
+                        // (borrow of base_styles ends via old_owned
+                        // clone below — see the restructured match)
+                        let _ = &old_owned;
                         if os.display != ns.display {
                             display_flipped = true;
                         }
-                        match crate::restyle::categorize(os, ns) {
+                        match crate::restyle::categorize(&old_owned, ns) {
                             Some(crate::restyle::Category::Layout) => any_layout = true,
                             Some(crate::restyle::Category::Paint) => {
                                 self.dirty_paint.insert(*id);
@@ -587,8 +903,13 @@ impl Pipeline {
                             }
                             None => {}
                         }
+                        self.start_transitions(*id, &old_owned, ns);
+                        self.maybe_queue_anim_sync(*id, Some(&old_owned), ns);
                     }
-                    None => any_layout = true,
+                    None => {
+                        any_layout = true;
+                        self.maybe_queue_anim_sync(*id, None, ns);
+                    }
                 }
                 self.tree.set_style(*id, ns);
             }
@@ -598,6 +919,21 @@ impl Pipeline {
             if any_layout {
                 restyled = true;
             }
+            // M7: keep pristine + effective maps in lockstep; the
+            // effective map gets this frame's overrides re-patched
+            // by the tick below.
+            let stale: Vec<NodeId> = self
+                .base_styles
+                .keys()
+                .filter(|id| !new_styles.contains_key(id))
+                .copied()
+                .collect();
+            for id in &stale {
+                self.base_styles.remove(id);
+                self.styles.remove(id);
+            }
+            self.base_styles = new_styles.clone();
+            self.refresh_effective_for_changed(&changed_hole);
             self.styles = new_styles;
         }
         // Signal->field sync (external writes into bound inputs).
@@ -639,13 +975,158 @@ impl Pipeline {
                 }
             }
         }
-        let needs_layout = self.structural || !self.dirty_layout.is_empty() || restyled;
+        // ---- M7 animation tick (before the skip-clean gate) ----
+        // Sample every live transition/animation at the current
+        // clock, restore last frame's patches on the effective
+        // map, then re-patch: layout/paint props land in `styles`
+        // (+ tree.set_style for layout ones) so the SAME layout
+        // pass below consumes them; composite props ride the
+        // splice via `anim_overrides`. Category dirty marks mirror
+        // the restyler's: layout overrides are honestly
+        // layout-dirty every frame (counters visible), paint
+        // overrides rebuild chunks, composite overrides cost zero.
+        let prev_overrides =
+            std::mem::replace(&mut self.anim_overrides, self.anim.tick(self.clock_ms));
+        // Settled-override fast path (M7): when this tick produced
+        // exactly what the last frame already composed AND nothing
+        // else is dirty, there is nothing to do. This is what makes
+        // a finished forwards-fill keyframe animation idle: its
+        // end values keep ticking (so `animated_value` still
+        // reports them) but the frame costs zero — no restore, no
+        // re-patch, no layout, no compose. The platform also stops
+        // requesting frames (`animations_active` counts only
+        // unfinished work), so in practice the tick does not even
+        // run while settled.
+        if self.anim_overrides == prev_overrides
+            && !prev_overrides.is_empty()
+            && !self.structural
+            && self.dirty_layout.is_empty()
+            && self.dirty_paint.is_empty()
+            && self.dirty_composite.is_empty()
+            && self.pending_layout.is_empty()
+            && self.input.dirty_fields.is_empty()
+            && !field_changed
+            && !restyled
+        {
+            return (FrameOutcome::Clean, Vec::new());
+        }
+        let restored = if prev_overrides.is_empty() {
+            HashSet::new()
+        } else {
+            // Restore pristine values the tree currently holds
+            // patched styles for (see restore_base_styles).
+            self.restore_base_styles(&prev_overrides)
+        };
+        // Restored nodes must re-layout this frame IF a layout pass
+        // runs anyway; nodes whose overrides vanished (animation
+        // ended, snapped by reload) also need paint so the pristine
+        // value is what actually gets drawn.
+        for id in &restored {
+            self.dirty_paint.insert(*id);
+        }
+        // Composite-only overrides never touch `styles`, so
+        // `restore_base_styles` above can't see them — they splice
+        // into each chunk's uniform at compose from
+        // `anim_overrides`/`base_styles`. But the spliced uniform
+        // is refreshed only for paint-dirty nodes, and a reload that
+        // changes only a composite property (e.g. `opacity`) marks
+        // the node composite-dirty without paint-dirty. When the
+        // override then vanishes (reload snapping the transition,
+        // set_reduced_motion), nothing would refresh the uniform:
+        // the last mid-flight value would stay on screen forever.
+        // So a node whose prev overrides vanish — or change while
+        // the node is not otherwise paint-dirty this frame — gets
+        // paint-dirty here. (When SOME override remains, the tick
+        // re-patch below already marks paint-dirty via its
+        // categories; this covers the vanished case plus
+        // mid-flight→mid-flight value changes across a reload.)
+        for (id, prev_ovs) in &prev_overrides {
+            if self.dirty_paint.contains(id) {
+                continue;
+            }
+            let vanished = !self.anim_overrides.contains_key(id);
+            let changed = self.anim_overrides.get(id) != Some(prev_ovs);
+            if vanished || changed {
+                self.dirty_paint.insert(*id);
+            }
+        }
+        let restyled_layout_override = restored.iter().any(|id| {
+            prev_overrides.get(id).is_some_and(|ovs| {
+                ovs.iter()
+                    .any(|(p, v)| v.category(p) == PropCategory::Layout)
+            })
+        });
+        let mut anim_layout_ids: Vec<NodeId> = Vec::new();
+        let mut anim_any = false;
+        // Iterate the node ids (cheap copy), then read each
+        // node's overrides by key: cloning the whole override
+        // map per frame was ~1 ms at 1,000 animated nodes
+        // (measured; the tick itself is ~0.2 ms).
+        let anim_ids: Vec<NodeId> = self.anim_overrides.keys().copied().collect();
+        for id in anim_ids {
+            let Some(ovs) = self.anim_overrides.get(&id) else {
+                continue;
+            };
+            // Categorize first: composite-only nodes (the 1000-node
+            // fast path) never need a cloned effective style.
+            let mut cat_layout = false;
+            let mut cat_paint = false;
+            let mut cat_composite = false;
+            for (prop, val) in ovs.iter() {
+                match val.category(prop) {
+                    PropCategory::Layout => cat_layout = true,
+                    PropCategory::Paint => cat_paint = true,
+                    PropCategory::Composite => cat_composite = true,
+                }
+            }
+            if !cat_layout && !cat_paint {
+                // Nothing to patch into the effective style map.
+                if cat_composite {
+                    self.dirty_composite.insert(id);
+                    self.dirty_paint.insert(id);
+                }
+                anim_any = true;
+                continue;
+            }
+            let Some(base) = self.base_styles.get(&id).cloned() else {
+                continue;
+            };
+            let mut eff = base;
+            for (prop, val) in ovs.iter() {
+                if matches!(
+                    val.category(prop),
+                    PropCategory::Layout | PropCategory::Paint
+                ) {
+                    crate::anim::apply_value(&mut eff, prop, val);
+                }
+            }
+            self.styles.insert(id, eff.clone());
+            if cat_layout {
+                self.tree.set_style(id, &eff);
+                self.dirty_layout.insert(id);
+                self.dirty_paint.insert(id);
+                anim_layout_ids.push(id);
+            }
+            if cat_paint {
+                self.dirty_paint.insert(id);
+            }
+            if cat_composite {
+                self.dirty_composite.insert(id);
+                self.dirty_paint.insert(id);
+            }
+            anim_any = true;
+        }
+        let needs_layout = self.structural
+            || !self.dirty_layout.is_empty()
+            || restyled
+            || restyled_layout_override;
         let paint_dirty = !self.dirty_paint.is_empty()
             || !self.dirty_composite.is_empty()
             || !self.input.dirty_fields.is_empty();
-        if !needs_layout && !paint_dirty && !field_changed {
+        if !needs_layout && !paint_dirty && !field_changed && !anim_any {
             return (FrameOutcome::Clean, Vec::new());
         }
+        let _ = &anim_layout_ids;
         // Order cache (paint splice order): structural frames only.
         if self.structural || self.order_gen != self.structural_gen || self.order.is_empty() {
             self.order = self.arena.borrow().preorder();
@@ -657,6 +1138,43 @@ impl Pipeline {
             // so this changes no complexity class.
             for &id in &self.order {
                 self.dirty_paint.insert(id);
+            }
+        }
+        // M7: on structural frames, cancel animations of removed
+        // nodes (leak check: live_animations drops with the tree)
+        // and queue first-time keyframe syncs for new nodes.
+        if self.structural {
+            let a = self.arena.borrow();
+            self.anim.retain_alive(|id| a.get(id).is_some());
+            self.anim_overrides.retain(|id, _| a.get(*id).is_some());
+            // Prune style entries of removed nodes so `base_styles`
+            // tracks the live tree (the stylesheet-swap path prunes
+            // too, but removals must not wait for one).
+            let dead: Vec<NodeId> = self
+                .base_styles
+                .keys()
+                .filter(|id| a.get(**id).is_none())
+                .copied()
+                .collect();
+            drop(a);
+            for id in dead {
+                self.base_styles.remove(&id);
+                self.styles.remove(&id);
+            }
+            // Queue first-time syncs only for nodes the arena
+            // still has: `base_styles` keeps entries for removed
+            // nodes until the next stylesheet swap prunes them,
+            // and syncing a dead id would resurrect its animation
+            // right after `retain_alive` cancelled it.
+            let a = self.arena.borrow();
+            for id in self.base_styles.keys() {
+                if a.get(*id).is_some() {
+                    // Structural re-queues must not restart running
+                    // keyframes: only fill in entries that are absent
+                    // (fresh nodes get the forced-sync `None`, which
+                    // is correct — there is nothing running yet).
+                    self.anim_sync_pending.entry(*id).or_insert(None);
+                }
             }
         }
         let laid = needs_layout;
@@ -683,6 +1201,73 @@ impl Pipeline {
             // (parent_move_rebuilds_zero_fragments). Paint-dirty
             // nodes from restyles/holes are already in the set.
         }
+        // M7: drain queued keyframe syncs now that rects are
+        // current (mount/insert/reload/name-change). A sync that
+        // starts an animation this frame marks its node
+        // composite/paint/layout-dirty per category so the single
+        // compose below paints frame 1 of the animation.
+        if !self.anim_sync_pending.is_empty() {
+            let pending: Vec<(NodeId, Option<String>)> = self.anim_sync_pending.drain().collect();
+            for (id, previous_name) in pending {
+                // A queued sync can outlive its node (removal
+                // between queueing and drain) — never resurrect
+                // animations for nodes the arena no longer has.
+                if self.arena.borrow().get(id).is_none() {
+                    continue;
+                }
+                let Some(style) = self.base_styles.get(&id).cloned() else {
+                    continue;
+                };
+                let rect = self.rect_or_zero(id);
+                let before = self.anim.live_count();
+                self.anim.sync_animation(
+                    id,
+                    &style,
+                    &self.keyframes,
+                    rect,
+                    self.clock_ms,
+                    previous_name.as_deref(),
+                );
+                if self.anim.live_count() != before || self.anim_overrides.contains_key(&id) {
+                    self.dirty_composite.insert(id);
+                    self.dirty_paint.insert(id);
+                }
+            }
+            // Re-tick so freshly synced animations contribute
+            // their t=0 values to THIS frame's compose.
+            let fresh = self.anim.tick(self.clock_ms);
+            for (id, ovs) in fresh {
+                self.anim_overrides.entry(id).or_default().extend(ovs);
+            }
+            // Layout-category keyframe props synced this frame:
+            // patch effective styles + tree now (layout already
+            // ran; nodes go to pending_layout for next frame —
+            // except mount frames, where structural layout next
+            // frame is already guaranteed by the dirty marks).
+            // (Same no-clone iteration as the tick re-patch:
+            // ids copied out, overrides read by key.)
+            let sync_ids: Vec<NodeId> = self.anim_overrides.keys().copied().collect();
+            for id in sync_ids {
+                let Some(base) = self.base_styles.get(&id).cloned() else {
+                    continue;
+                };
+                let Some(ovs) = self.anim_overrides.get(&id) else {
+                    continue;
+                };
+                let mut eff = base;
+                let mut touched = false;
+                for (prop, val) in ovs {
+                    if val.category(prop) == PropCategory::Layout {
+                        crate::anim::apply_value(&mut eff, prop, val);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    self.tree.set_style(id, &eff);
+                    self.pending_layout.insert(id);
+                }
+            }
+        }
         // Step 4 (M6.1): re-evaluate hover AFTER layout but BEFORE
         // the frame's single compose. The old code composed, then
         // threw the compose away and repainted when step-4 hover
@@ -697,6 +1282,7 @@ impl Pipeline {
                 let ctx = HitContext {
                     rects: &self.last_rects,
                     scroll_offsets: &self.scroll_offsets,
+                    matrices: self.paint.world_matrices(),
                 };
                 self.input.update_hover(&mut a, &self.styles, &ctx)
             };
@@ -732,6 +1318,7 @@ impl Pipeline {
             &self.order,
             &paint_dirty_set,
             &mut self.engine,
+            &self.anim_overrides,
         );
         self.append_caret_overlays(&mut cmds);
         self.input.dirty_fields.clear();
@@ -782,6 +1369,15 @@ impl Pipeline {
             let graphemes: Vec<&str> =
                 unicode_segmentation::UnicodeSegmentation::graphemes(value.as_str(), true)
                     .collect();
+            // M7: overlays ride the field's world matrix (same
+            // convention as chunk splice: layout coords + matrix),
+            // so a transformed field carries its caret with it.
+            let world = self
+                .paint
+                .world_matrices()
+                .get(&id)
+                .copied()
+                .unwrap_or(Affine2::IDENTITY);
             let (s, e) = st.selection();
             // Measure via the pipeline engine (cache-warm): the
             // prefix shape is a hit after the first frame.
@@ -812,6 +1408,8 @@ impl Pipeline {
                         border_color: [0.0, 0.0, 0.0, 0.0],
                         border_width: 0.0,
                     },
+                    matrix: world,
+                    clip: None,
                 });
             }
             if st.caret_visible {
@@ -827,6 +1425,8 @@ impl Pipeline {
                         border_color: [0.0, 0.0, 0.0, 0.0],
                         border_width: 0.0,
                     },
+                    matrix: world,
+                    clip: None,
                 });
             }
         }

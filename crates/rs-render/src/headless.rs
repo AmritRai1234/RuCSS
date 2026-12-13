@@ -24,7 +24,7 @@
 //! be flaky by construction.
 
 use crate::DrawCmd;
-use crate::display_list;
+use crate::display_list::{self, Affine2};
 use crate::pipeline::RectPipeline;
 use crate::text::{TextAlign, TextEngine, TextStyle};
 use crate::text_pipeline::{self, TextPipeline};
@@ -150,7 +150,9 @@ pub fn render_to_rgba_pref(
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut rect_pipeline = RectPipeline::new(&device, format);
-    let vertex_cache = display_list::compile(scene, scale);
+    let mut counters = crate::instrumentation::Counters::new();
+    let instances = display_list::compile_instances(scene);
+    let total = instances.len() as u32;
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("rs-headless-encoder"),
@@ -171,13 +173,17 @@ pub fn render_to_rgba_pref(
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        rect_pipeline.draw(
+        rect_pipeline.draw_instanced(
             &device,
             &queue,
             &mut pass,
-            &vertex_cache,
+            &instances,
+            0,
+            &instances,
+            total,
             [width as f32, height as f32],
             scale,
+            &mut counters,
         );
         // Text pass when the scene has glyphs (same pipelines as the
         // windowed renderer; a fresh engine/atlas per call is fine
@@ -265,6 +271,203 @@ pub fn render_to_rgba_pref(
     })
 }
 
+/// Persistent headless renderer (M7 first-task measurement).
+///
+/// [`render_to_rgba`] builds a fresh pipeline per call, which resets
+/// every buffer counter — useless for proving the persistent-buffer
+/// fast path across frames. `HeadlessRenderer` keeps the device,
+/// the [`RectPipeline`] (unit quad + instance buffer), the previous
+/// frame's instance rows and one [`crate::instrumentation::Counters`]
+/// alive between calls, and applies the SAME span-diff upload logic
+/// as `Renderer::redraw`: a composite-only change (matrix/alpha in
+/// the rows) uploads one `write_buffer` over the changed row span,
+/// instance buffer GROWTH is the only thing counted in
+/// `vertex_buffer_rebuilds`, and unchanged rows upload nothing.
+///
+/// Text is not drawn (the 1,000-node bench is rects-only, and the
+/// windowed renderer's full text recompile on scene change is a
+/// documented residual in `lib.rs`).
+pub struct HeadlessRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    rect_pipeline: RectPipeline,
+    instance_rows: Vec<display_list::RectInstance>,
+    counters: crate::instrumentation::Counters,
+}
+
+impl HeadlessRenderer {
+    /// Open the device and create the persistent pipelines.
+    /// `None` when no usable adapter exists (tests skip).
+    pub fn new(preference: AdapterPreference) -> Option<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let adapter = request_headless_adapter(&instance, preference)?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("rs-headless-persistent"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            trace: wgpu::Trace::Off,
+        }))
+        .ok()?;
+        Some(Self {
+            rect_pipeline: RectPipeline::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb),
+            device,
+            queue,
+            instance_rows: Vec::new(),
+            counters: crate::instrumentation::Counters::new(),
+        })
+    }
+
+    /// Counters shared across every `render` call on this renderer —
+    /// the per-frame deltas are the M7 measurement.
+    pub fn counters(&self) -> &crate::instrumentation::Counters {
+        &self.counters
+    }
+
+    /// Render one frame, uploading only the changed instance-row
+    /// span (full upload on first frame / row-count change). The
+    /// readback image is returned for probe assertions; the draw
+    /// itself completes before the readback is mapped.
+    pub fn render(
+        &mut self,
+        scene: &[DrawCmd],
+        width: u32,
+        height: u32,
+        scale: f32,
+        clear: wgpu::Color,
+    ) -> Option<RenderedImage> {
+        let rows = display_list::compile_instances(scene);
+        let (first, lo, hi): (usize, usize, usize) = if rows.len() != self.instance_rows.len() {
+            (0, 0, rows.len())
+        } else {
+            let mut f = rows.len();
+            let mut l = 0usize;
+            for (i, (new, old)) in rows.iter().zip(self.instance_rows.iter()).enumerate() {
+                if new != old {
+                    if i < f {
+                        f = i;
+                    }
+                    l = i + 1;
+                }
+            }
+            (if l == 0 { 0 } else { f }, f, l)
+        };
+        let total = rows.len() as u32;
+        let changed: Vec<display_list::RectInstance> = rows[lo..hi].to_vec();
+        self.instance_rows = rows;
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rs-headless-persistent-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rs-headless-persistent-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rs-headless-persistent-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.rect_pipeline.draw_instanced(
+                &self.device,
+                &self.queue,
+                &mut pass,
+                &self.instance_rows,
+                first,
+                &changed,
+                total,
+                [width as f32, height as f32],
+                scale,
+                &mut self.counters,
+            );
+        }
+        let bytes_per_row_padded = (width * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rs-headless-persistent-readback"),
+            size: (bytes_per_row_padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row_padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv().ok()?.ok()?;
+        let tight_row = (width * 4) as usize;
+        let mut rgba = Vec::with_capacity(tight_row * height as usize);
+        {
+            let view = readback.slice(..).get_mapped_range();
+            for row in 0..height as usize {
+                let src = row * bytes_per_row_padded as usize;
+                rgba.extend_from_slice(&view[src..src + tight_row]);
+            }
+        }
+        readback.unmap();
+        Some(RenderedImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
 /// Normal adapter first, software fallback second (see module docs).
 /// `Software` preference goes straight to the fallback adapter.
 fn request_headless_adapter(
@@ -327,12 +530,15 @@ pub fn probe_scene() -> Vec<DrawCmd> {
                 border_color: [1.0, 0.0, 0.0, 1.0],
                 border_width: 4.0,
             },
+            matrix: Affine2::IDENTITY,
+            clip: None,
         },
         DrawCmd::TextRun {
             x: 40.0,
             y: 40.0,
             glyphs,
             color: [1.0, 1.0, 1.0, 1.0],
+            matrix: Affine2::IDENTITY,
         },
     ]
 }

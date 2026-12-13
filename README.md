@@ -70,7 +70,15 @@ shared behind `Arc`, composite changes update per-node uniforms with
 zero chunk rebuilds, one compose per frame, and a persistent-Taffy
 measure-stable fast path — structural cost flat at 1k/10k/100k,
 release wall-clock 0.032/0.249/7.73 ms per change vs
-0.52/17.6/248 ms before)**; the `component!`
+0.52/17.6/248 ms before), and M7 (transitions + keyframes on an
+injectable stepped clock: CSS easing incl. cubic-bezier/steps,
+interruption from the current interpolated value, reloads snap,
+composite-only flights with zero restyle/layout/reshape/fragment
+rebuilds per frame, inverse-transform hit testing, a persistent
+instanced GPU renderer uploading only changed instance rows —
+1000 animated nodes ≈ 2.1 ms pipeline CPU/frame, 112 B/node/frame,
+1 upload, 0 buffer rebuilds; text still full-recompiles per scene).
+`component!`
 macro above is still a stub — real expansion lands at M8. M2 parses
 real CSS with lightningcss (error
 recovery: unknown properties warn with file/line and styling
@@ -111,6 +119,7 @@ cargo run --example rs-layout   # M2: CSS string -> cascade -> Taffy -> paint
 cargo run --example rs-text     # M3: styled text, wrap/reflow, sharp at 2x
 cargo run --example rs-hot      # M4: edit examples/hot.css live (color=paint-only, padding=relayout, broken syntax=overlay + last good kept)
 cargo run --example rs-form     # M6: hover/press/focus/caret, disabled button, text field (try Tab, typing, emoji backspace)
+cargo run --example rs-motion   # M7: transitions, keyframes pulse/spinner, press-scale, group-opacity artifact
 cargo test                      # workspace unit tests
 cargo clippy --all-targets -- -D warnings && cargo fmt --check
 ```

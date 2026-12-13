@@ -37,3 +37,7 @@ path = "rs_hot.rs"
 [[example]]
 name = "rs-form"
 path = "rs_form.rs"
+
+[[example]]
+name = "rs-motion"
+path = "rs_motion.rs"
