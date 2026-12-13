@@ -939,3 +939,154 @@ wall-clock is ~32× faster at 100k and trivial at spec scale.
    per-example checklist (resize, minimize/restore, HiDPI
    sharpness, idle CPU, form interactions, hot-reload
    overlay). One command, ~5 minutes, on the user's machine.
+
+## M7 — transitions, keyframes, persistent instanced renderer
+
+**First task (reviewer's): persistent GPU buffers.** The rect
+renderer is now INSTANCED: one constant 6-vertex unit quad
+buffer (uploaded once, never rebuilt) + a per-instance row
+buffer (112 B: center/half/radius/border/fills + re-based
+matrix + world clip). The vertex shader works in LOCAL space
+(`local = center + corner*(half+2)`), so the SDF stays exact
+under any affine transform without a shader-side inverse;
+the matrix is re-based about the rect center
+(`world = center + M*(local-center) + ef`) which also bakes
+the CSS `transform-origin` (default 50%/50%) in at compile
+time. The AA fringe derives from the matrix's max singular
+scale. `Renderer::redraw` diffs instance rows against the
+previous frame and issues ONE `write_buffer` over the changed
+span `[first*112 .. ]`; the instance buffer only grows
+(geometric doubling, else untouched) and only growth bumps
+`vertex_buffer_rebuilds`. Counters: `bytes_uploaded`,
+`buffer_uploads`. Two shader lessons, both caught by the
+headless pixel probes: a varying named `clip` collides with
+`@builtin(position) clip` (renamed `clip_r`), and a non-indexed
+quad needs 6 vertices (0..6), not 4 (that draws one triangle —
+the shrinking-triangle probe scan found it).
+
+**Measured (1000 nodes, release, stepped clock, software
+adapter):** every flight frame `Drew`; Δlayout_passes == 0,
+Δfragments_rebuilt == 0, Δshaping_runs == 0 over 60 frames;
+pipeline CPU ≈ 2.1 ms/frame avg (budget 16 ms vsync);
+pipeline+GPU readback ≈ 4.9 ms avg, worst 6.2 ms; bytes
+uploaded exactly 112000 B/frame (1000 changed rows × 112 B);
+exactly 1 buffer upload/frame; 0 vertex-buffer rebuilds
+after frame 1. HeadlessRenderer (persistent device/pipeline/
+rows, rects only) drives the bench; windowed text still
+full-recompiles on any scene change — documented residual.
+Perf hunt note: the first bench profile pointed at the tick,
+and the real culprit was two `anim_overrides.clone()` deep
+clones + per-node style clones in the restore/repatch loops
+while animating (~1.2 ms/frame at 1000 nodes). Both loops now
+iterate node ids and clone only when a layout/paint patch
+actually needs an effective style; composite-only nodes (the
+fast path) clone nothing.
+
+**Clock.** One injectable clock (`Pipeline::clock_ms`),
+advanced by `advance_time(dt)` (tests step it deterministically)
+or by the platform from real elapsed time (capped 100 ms/frame)
+while `animations_active()`. Caret blink derives from the same
+clock, so blink + animation share one timer wake; idle (nothing
+active, no blink) is `ControlFlow::Wait` — 0% CPU. "Active"
+uses `is_active_at(now)`: a finished forwards-fill animation
+stays *applied* but is not *active*, so the platform idles and
+the frame tick returns `Clean` when overrides are unchanged
+(settled fast path) instead of recomposing identical values
+forever.
+
+**Style split (the load-bearing design).** `base_styles` =
+pristine cascade output; `styles` = effective (base + this
+frame's layout/paint overrides). ALL diffs (reload, restyle,
+class-hole) read/write base, so animated values can't poison
+the next diff (phantom transitions, broken reload snap).
+Each tick: restore base into `styles`+tree for nodes whose
+previous overrides existed, then re-patch from fresh overrides
+(composite props never touch styles — they flow into the
+splice uniform and the GPU row). Layout/paint overrides pay
+their category honestly per frame (layout: `tree.set_style`
++ dirty; test asserts a layout pass every flight frame).
+
+**Transitions.** Start only when a computed value changes at
+runtime (class-hole, interaction restyle) — never on mount
+(no old style), never on reload (`reload_styles` stops all
+animations and snaps; the tick's restore path undoes any
+mid-flight patch so the snap frame is drawn, not skipped).
+Interruption starts from the *current interpolated* override,
+retargeting the same (node, prop). Specs come from the NEW
+style (`transition_specs`: shorthand comma entries with
+paren-aware splitting + per-index longhand override; exact
+property beats `all`, later exact entry wins). Duration 0 =
+snap (not recorded).
+
+**Easing.** linear/ease/ease-in/ease-out/ease-in-out/
+cubic-bezier (x clamped 0..1, y may overshoot; Newton 8
+iterations + bisection 40 fallback)/steps(n, jump-*).
+Unit-tested against CSS-spec known values (ease(0.5)≈0.8024,
+ease-in(0.5)≈0.3153, ease-out symmetric, steps jump-end/start
+edges, overshoot > 1).
+
+**Keyframes.** `@keyframes` parsed (lightningcss), names
+matched against the node's `animation` shorthand + longhands
+(per-index override, first-entry semantics via
+`animation_params`). Missing `from`/`to` stops synthesize
+endpoints from the computed style. Direction/fill/iteration
+(incl. infinite) per CSS. No-restart semantics: a sync with
+the same name as the running animation keeps it flying;
+`previous_name` is stored per queued node (HashMap) so the
+drain can tell "same name re-synced" from "name changed →
+restart". Structural frames queue syncs only for live arena
+nodes and prune dead entries from both style maps (a removed
+node's animation can never resurrect — leak-checked:
+`live_animations() == 0` after removal).
+
+**Interpolation.** Numbers/lengths lerp; colors lerp in
+PREMULTIPLIED linear sRGB (documented choice: hue-stable
+fades; Oklab rejected for v1); transforms lerp component-wise
+when the function lists match, else via matrix lerp;
+non-interpolatable pairs flip at 50%. Bare `scale`/`translate`/
+`rotate` CSS properties parse bare values (`scale: 0.96`,
+`rotate: 45deg`) as well as function syntax — the function-only
+parser silently produced identity transforms for bare values
+(caught by tests). `%` length endpoints capture in px at
+start against the node's own rect (documented deviation).
+Group opacity: per-primitive alpha for v1 (reviewer decision);
+overlapping children under `opacity < 1` show through each
+other — visible in `rs-motion`, offscreen layers are M10.
+
+**Hit testing.** `HitContext.matrices` carries each node's
+world matrix (composed in the paint splice, local coords,
+positioned at composition); `to_local` applies the inverse
+(singular → unhittable). A 0.96-scaled button hit-tests its
+scaled box (test: scaled corner hits, unscaled sliver misses).
+`overflow: hidden` clips use the AABB of the transformed
+rect. Caret/selection overlays use the world matrix too.
+Reduced motion: manual `set_reduced_motion` flag (winit 0.30
+exposes no OS setting — grep-verified); on → transitions are
+suppressed, keyframe animations record their end state
+(zero-duration forwards fill), and enabling it mid-flight
+re-syncs so end states land.
+
+**Scaling regression caught + fixed (M7):** the M7 splice
+regressed the 100k one-change bench from 7.73 ms to ~30 ms
+(structural counters exact, time only). Bucket timing put
+27 ms inside `paint()`: the splice had gained two hash probes
+per node (`styles.get`, `overrides` lookup) over a 100k-entry
+map, plus a parent-chain `depth_of` walk. Fixes: cache
+`clips_children` on the chunk (refreshed in the uniform pass),
+probe `styles` only when that node actually has overrides
+(and skip the overrides map entirely when it is empty), and
+track depth incrementally from preorder shape (parent
+identity vs stack top). Re-measured: **0.042 / 0.361 / 11.4 ms**
+at 1k/10k/100k. Lesson recorded: the splice hot loop is
+hash-free by design (M6.1); any per-node probe there is a
+scaling regression, and the `#[ignore]`d release bench is the
+only thing that sees it — run it every milestone.
+
+**Bugs the tests caught this milestone:** reload/reduced-motion
+clearing overrides defeated the tick restore (snap frame
+skipped → `Clean` over stale pixels); composite-only vanished
+overrides never refreshed the spliced uniform (needs paint
+dirty); zero-duration reduced-motion recordings sampled the
+START frame (`progress_at` now returns end_progress for
+duration 0); structural sync queue resurrecting removed
+nodes' animations.

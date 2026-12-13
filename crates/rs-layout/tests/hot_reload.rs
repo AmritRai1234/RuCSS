@@ -57,7 +57,7 @@ fn apply_reload(
 ) -> (Duration, Vec<rs_render::DrawCmd>) {
     let start = Instant::now();
     let text = std::fs::read_to_string(path).expect("read css");
-    let (rules, warnings) = parse_stylesheet(&text, "hot.css");
+    let (rules, warnings, _kf) = parse_stylesheet(&text, "hot.css");
     for w in &warnings {
         eprintln!("css warning: {w}");
     }
@@ -77,7 +77,7 @@ fn color_edit_zero_layout_passes_and_under_50ms() {
     let (dir, file) = temp_css("color", CSS_V1);
     let (mut arena, root, _title) = demo_arena();
     let mut engine = rs_layout::LayoutTextEngine::new();
-    let (rules, _) = parse_stylesheet(CSS_V1, "hot.css");
+    let (rules, _, _kf) = parse_stylesheet(CSS_V1, "hot.css");
     let mut styles = compute_styles(&arena, &rules);
     let layout =
         compute_layout_counted(&arena, &styles, &mut engine, (800.0, 600.0), &mut counters);
@@ -124,7 +124,7 @@ fn padding_edit_relayouts() {
     let (dir, file) = temp_css("padding", CSS_V1);
     let (mut arena, _root, _title) = demo_arena();
     let mut engine = rs_layout::LayoutTextEngine::new();
-    let (rules, _) = parse_stylesheet(CSS_V1, "hot.css");
+    let (rules, _, _kf) = parse_stylesheet(CSS_V1, "hot.css");
     let mut styles = compute_styles(&arena, &rules);
     let layout =
         compute_layout_counted(&arena, &styles, &mut engine, (800.0, 600.0), &mut counters);
@@ -164,13 +164,13 @@ fn padding_edit_relayouts() {
 fn broken_edit_keeps_last_good_stylesheet() {
     let (dir, file) = temp_css("broken", CSS_V1);
     let (mut arena, root, _title) = demo_arena();
-    let (rules1, _) = parse_stylesheet(CSS_V1, "hot.css");
+    let (rules1, _, _kf) = parse_stylesheet(CSS_V1, "hot.css");
     let styles = compute_styles(&arena, &rules1);
     let good_bg = styles.get(&root).expect("card has a style").background;
 
     // Totally unparseable content.
     std::fs::write(&file, "{{{{ not css at all ;;").unwrap();
-    let (rules2, warnings2) = parse_stylesheet("{{{{ not css at all ;;", "hot.css");
+    let (rules2, warnings2, _kf) = parse_stylesheet("{{{{ not css at all ;;", "hot.css");
     let is_total_failure = warnings2
         .iter()
         .any(|w| w.level == rs_style::CssLevel::Error);

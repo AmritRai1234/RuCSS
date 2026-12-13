@@ -220,7 +220,7 @@ mod tests {
     }
 
     fn style_of(arena: &NodeArena, css: &str, target: NodeId) -> ComputedStyle {
-        let (rules, warnings) = parse_stylesheet(css, "test.css");
+        let (rules, warnings, _kf) = parse_stylesheet(css, "test.css");
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         compute_styles(arena, &rules)
             .remove(&target)

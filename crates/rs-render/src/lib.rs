@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use winit::window::Window;
 
-pub use display_list::{DrawCmd, RoundedRect};
+pub use display_list::{Affine2, DrawCmd, RoundedRect};
 pub use pipeline::RectPipeline;
 
 /// Errors that prevent creating a usable [`Renderer`].
@@ -66,7 +66,7 @@ pub struct Renderer {
     /// Last scene actually drawn. `None` = never drawn / invalidated.
     scene_cache: Option<Vec<DrawCmd>>,
     /// Compiled vertices for `scene_cache` (scale applied).
-    vertex_cache: Vec<display_list::Vertex>,
+    instance_rows: Vec<display_list::RectInstance>,
     /// Scale the vertex cache was compiled at.
     vertex_scale: f32,
     /// Per-instance instrumentation (M5): frames/rebuilds live here.
@@ -112,9 +112,9 @@ impl Renderer {
             text_pipeline,
             text_engine: text::TextEngine::new(),
             swash: cosmic_text::SwashCache::new(),
+            instance_rows: Vec::new(),
             glyph_vertex_cache: Vec::new(),
             scene_cache: None,
-            vertex_cache: Vec::new(),
             vertex_scale: 1.0,
             counters: instrumentation::Counters::new(),
         })
@@ -184,13 +184,42 @@ impl Renderer {
             self.counters.inc_rebuilds();
             self.scene_cache = Some(scene.to_vec());
         }
-        // Recompile BOTH caches whenever the scene or the scale changed.
-        // (Keying only off scale/emptiness would draw stale vertices for
-        // a new scene at the same scale — glyphs included.)
-        if scene_changed || scale_changed || self.vertex_cache.is_empty() {
-            self.vertex_cache = display_list::compile(scene, scale);
-            self.vertex_scale = scale;
-        }
+        // M7: rects are INSTANCED rows over a constant unit quad.
+        // Diff the new rows against the rows already on the GPU and
+        // upload only the changed span — a composite-only frame
+        // (transform/opacity) rewrites instance rows, never rebuilds
+        // vertices. The unit quad buffer is created once at pipeline
+        // construction and never touched again.
+        let rows = display_list::compile_instances(scene);
+        let (first, changed): (usize, &[display_list::RectInstance]) = if scale_changed {
+            (0, &rows)
+        } else {
+            let mut f = rows.len();
+            let mut l = 0usize;
+            for (i, (new, old)) in rows.iter().zip(self.instance_rows.iter()).enumerate() {
+                if new != old {
+                    if i < f {
+                        f = i;
+                    }
+                    l = i + 1;
+                }
+            }
+            if rows.len() != self.instance_rows.len() {
+                f = 0;
+                l = rows.len();
+            }
+            if l == 0 { (0, &[]) } else { (f, &rows[f..l]) }
+        };
+        let total = rows.len() as u32;
+        let changed_rows = changed.to_vec();
+        let instances_for_upload = rows.clone();
+        self.instance_rows = rows;
+        self.vertex_scale = scale;
+        // Text: full recompile only when the scene structurally
+        // changed (glyph layout is not part of the composite fast
+        // path; a transform on a text-bearing node rebuilds that
+        // node's chunk upstream and lands here as a scene change —
+        // still zero *reshaping*, the shape cache absorbs it).
         if scene_changed || scale_changed || self.glyph_vertex_cache.is_empty() {
             let (glyphs, repacked) = text_pipeline::compile_text(
                 scene,
@@ -199,19 +228,27 @@ impl Renderer {
                 &mut self.text_pipeline.atlas,
                 scale,
             );
-            let _ = repacked; // upload below is unconditional (see above)
+            let _ = repacked;
             self.glyph_vertex_cache = glyphs;
-            // Always re-upload after a compile: a repack may have reset
-            // the atlas, and entries added since the last upload only
-            // exist in CPU pixels until now.
             self.text_pipeline.atlas.upload(&self.queue);
         }
-        self.present(&self.vertex_cache.clone(), scale, clear_color)
+        self.present_instances(
+            &instances_for_upload,
+            first,
+            &changed_rows,
+            total,
+            scale,
+            clear_color,
+        )
     }
 
-    fn present(
+    #[allow(clippy::too_many_arguments)]
+    fn present_instances(
         &mut self,
-        vertices: &[display_list::Vertex],
+        all_rows: &[display_list::RectInstance],
+        first: usize,
+        changed: &[display_list::RectInstance],
+        total: u32,
         scale: f32,
         clear_color: wgpu::Color,
     ) -> bool {
@@ -256,13 +293,17 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            self.pipeline.draw(
+            self.pipeline.draw_instanced(
                 &self.device,
                 &self.queue,
                 &mut pass,
-                vertices,
+                all_rows,
+                first,
+                changed,
+                total,
                 [self.config.width as f32, self.config.height as f32],
                 scale,
+                &mut self.counters,
             );
             // Text pass (M3): glyphs over rects, same render pass.
             let glyphs = std::mem::take(&mut self.glyph_vertex_cache);
@@ -302,6 +343,8 @@ mod tests {
                 border_color: [0.0, 0.0, 0.0, 0.0],
                 border_width: 0.0,
             },
+            matrix: Affine2::IDENTITY,
+            clip: None,
         }
     }
 

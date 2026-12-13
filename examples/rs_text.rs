@@ -80,7 +80,7 @@ fn scene(
     );
     arena.create(NodeKind::Text("Add".to_string()), Some(button));
 
-    let (rules, warnings) = parse_stylesheet(CSS, "rs_text.css");
+    let (rules, warnings, _kf) = parse_stylesheet(CSS, "rs_text.css");
     for warning in &warnings {
         eprintln!("{warning}");
     }

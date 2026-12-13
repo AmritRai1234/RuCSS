@@ -134,6 +134,24 @@ here with the milestone that will revisit it.
   the whole scene is M7 renderer work — the composite-uniform
   seam here is exactly what it consumes. The renderer also
   still full-recompiles on any scene change (`redraw`).
+- **M7 animation deferrals:** group opacity stays per-primitive
+  (overlapping children under `opacity < 1` show through each other —
+  artifact shown in `rs-motion`; offscreen group layers are M10).
+  `var()` inside `@keyframes` stops is not resolved (unresolved →
+  endpoint omitted, computed value fills in). `@keyframes` inside
+  `@media` is skipped with the media block. Keyframe length
+  endpoints given in `%` are captured in px against the node's own
+  rect at animation start (documented simplification — a resize
+  mid-animation does not re-resolve). Text glyphs rotate with their
+  quad but are not re-rasterized under rotation (atlas keyed
+  untransformed); the windowed renderer still full-recompiles text
+  on any scene change (rect instancing is persistent; text streaming
+  is the residual). Clip rects for transformed `overflow: hidden`
+  ancestors are axis-aligned bounding boxes of the transformed
+  rect. Reduced motion is a manual `Pipeline::set_reduced_motion`
+  flag (winit 0.30 exposes no OS setting — verified by grep).
+  Transform hit-testing is no longer identity: `to_local` applies
+  the inverse world matrix (M7), as is the caret overlay matrix.
 - **Selection drawn over the text:** pipeline appends caret/
   selection overlays after paint, so the selection rect
   (alpha 0.35) is drawn *over* the glyphs — tinting the letters

@@ -52,6 +52,14 @@ run rs-hot \
   "Fix the syntax -> overlay disappears, new style applies" \
   "Hover/focus state survives a reload"
 
+run rs-motion \
+  "Hover the card: smooth lift + brighten (transition), no judder" \
+  "Press ASSIST button: scales to 0.96 smoothly, clicks still register on the scaled box" \
+  "Badge pulses forever; spinner rotates forever (idle CPU is NOT 0% while these run — correct)" \
+  "Hover GROW: width eases out (layout animation, slightly heavier feel is expected)" \
+  "Bottom block: overlapping children show through each other under opacity 0.5 — judge: acceptable artifact or blocker?" \
+  "Cross the window edge / minimize: animation pauses cleanly, resumes on redraw"
+
 echo
 echo "Done. Note anything that felt off, even slightly — a feel problem"
 echo "is much cheaper now (pre-macro) than after M8. Paste notes back"

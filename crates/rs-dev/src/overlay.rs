@@ -9,7 +9,7 @@
 //! `rs_style::parse_stylesheet` as warnings, get logged with
 //! file/line, and never raise this overlay.
 
-use rs_render::display_list::DrawCmd;
+use rs_render::display_list::{Affine2, DrawCmd};
 use rs_render::text::{TextAlign, TextEngine, TextStyle};
 use rs_style::CssWarning;
 
@@ -124,6 +124,8 @@ pub fn append_overlay(
             border_width: 1.5,
             border_color: [0.9, 0.25, 0.3, 1.0],
         },
+        matrix: Affine2::IDENTITY,
+        clip: None,
     });
     if !shaped.glyphs.is_empty() {
         scene.push(DrawCmd::TextRun {
@@ -131,6 +133,7 @@ pub fn append_overlay(
             y: BAR_Y + BAR_PAD_Y,
             glyphs: std::sync::Arc::from(std::mem::take(&mut shaped.glyphs).into_boxed_slice()),
             color: [1.0, 1.0, 1.0, 1.0],
+            matrix: Affine2::IDENTITY,
         });
     }
 }
@@ -167,6 +170,8 @@ mod tests {
                 border_color: [1.0, 0.0, 0.0, 1.0],
                 border_width: 4.0,
             },
+            matrix: Affine2::IDENTITY,
+            clip: None,
         }];
         let mut engine = TextEngine::new();
         append_overlay(&mut scene, &probe_error(), &mut engine, 200.0);
@@ -185,6 +190,8 @@ mod tests {
                 width,
                 height,
                 style,
+                matrix: Affine2::IDENTITY,
+                clip: None,
             } => {
                 assert_eq!((*x, *y), (BAR_X, BAR_Y));
                 assert!(*width > 60.0 && *height > 30.0, "bar {width}x{height}");
@@ -217,6 +224,8 @@ mod tests {
                 border_color: [1.0, 0.0, 0.0, 1.0],
                 border_width: 4.0,
             },
+            matrix: Affine2::IDENTITY,
+            clip: None,
         }];
         let mut engine = TextEngine::new();
         append_overlay(&mut scene, &probe_error(), &mut engine, 960.0);
@@ -275,6 +284,8 @@ mod tests {
                 border_color: [1.0, 0.0, 0.0, 1.0],
                 border_width: 4.0,
             },
+            matrix: Affine2::IDENTITY,
+            clip: None,
         }];
         let clear = PROBE_CLEAR;
         let Some(img) = render_to_rgba_pref(&scene, 200, 120, 1.0, clear, AdapterPreference::Auto)

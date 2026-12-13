@@ -105,6 +105,9 @@ struct App {
     /// M6: last-blink-tick instant + whether the loop timeout is armed.
     last_blink: Instant,
     blink_armed: bool,
+    /// M7: last animation-clock step (real elapsed time fed into
+    /// the pipeline's injectable clock while animations are live).
+    last_anim_step: Instant,
     /// Current winit modifiers (shift→selection extension).
     modifiers: ModifiersState,
 }
@@ -170,6 +173,7 @@ impl App {
             on_wake,
             session: None,
             last_blink: Instant::now(),
+            last_anim_step: Instant::now(),
             blink_armed: false,
             modifiers: ModifiersState::empty(),
         }
@@ -197,6 +201,13 @@ impl App {
                 pipe.input.cursor_for_hover(&a, pipe.styles())
             };
             window.set_cursor(cursor_icon(cursor));
+            // M7: while animations are live, keep drawing at
+            // vsync (winit paces RedrawRequested — no busy loop,
+            // and the loop returns to Wait the moment the last
+            // animation finishes).
+            if session.pipeline.animations_active() {
+                window.request_redraw();
+            }
             return;
         }
         let scene = (self.scene_fn)(logical_w, logical_h, renderer.text_engine());
@@ -228,23 +239,55 @@ impl App {
         self.blink_armed = session.pipeline.input.blink_active();
     }
 
+    /// Loop wake scheduling (M6 blink + M7 animations): the loop
+    /// sleeps (`Wait`, 0% idle CPU) unless a caret is blinking or
+    /// an animation is live.
+    ///
+    /// * Blink: advance the pipeline clock 500 ms at the deadline
+    ///   (existing M6 behavior, unchanged when no animation runs).
+    /// * Animations: step the pipeline clock by real elapsed time
+    ///   (capped at 100 ms so a stall can't fast-forward an
+    ///   animation), request a redraw, and wake again at the next
+    ///   vsync-ish deadline (16 ms). The earliest of the two
+    ///   deadlines wins.
     fn maybe_blink(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.blink_armed {
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
+        let animating = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.pipeline.animations_active());
+        let mut deadline: Option<Instant> = None;
+        if self.blink_armed {
+            if self.last_blink.elapsed() >= Duration::from_millis(500) {
+                self.last_blink = Instant::now();
+                if let Some(session) = self.session.as_mut()
+                    && session.pipeline.advance_clock(500)
+                    && let Some(w) = self.window.clone()
+                {
+                    w.request_redraw();
+                }
+            }
+            deadline = Some(self.last_blink + Duration::from_millis(500));
         }
-        if self.last_blink.elapsed() >= Duration::from_millis(500) {
-            self.last_blink = Instant::now();
-            if let Some(session) = self.session.as_mut()
-                && session.pipeline.advance_clock(500)
-                && let Some(w) = self.window.clone()
-            {
+        if animating {
+            let now = Instant::now();
+            let dt = now.duration_since(self.last_anim_step);
+            self.last_anim_step = now;
+            let capped = dt.min(Duration::from_millis(100));
+            if let Some(session) = self.session.as_mut() {
+                session.pipeline.advance_time(capped.as_millis() as u64);
+            }
+            if let Some(w) = self.window.clone() {
                 w.request_redraw();
             }
+            let next = now + Duration::from_millis(16);
+            deadline = Some(deadline.map_or(next, |d| d.min(next)));
+        } else {
+            self.last_anim_step = Instant::now();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            self.last_blink + Duration::from_millis(500),
-        ));
+        match deadline {
+            Some(d) => event_loop.set_control_flow(ControlFlow::WaitUntil(d)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 }
 

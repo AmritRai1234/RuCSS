@@ -17,3 +17,7 @@ parcel_selectors.workspace = true
 rs-render = { path = "../rs-render" }
 rs-reactive.workspace = true
 unicode-segmentation.workspace = true
+
+[dev-dependencies]
+# M7 bench: HeadlessRenderer's clear color is `wgpu::Color`.
+wgpu.workspace = true

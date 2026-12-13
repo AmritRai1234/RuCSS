@@ -11,11 +11,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rs_render::display_list::{DrawCmd, RoundedRect};
+use rs_render::display_list::{Affine2, DrawCmd, RoundedRect};
 use rs_render::text::TextEngine;
 use rs_style::computed::ComputedStyle;
 
 use crate::Rect;
+use crate::anim::AnimValue;
 use crate::layout::{align_of, text_style_of};
 use crate::node::{Node, NodeArena, NodeId, NodeKind};
 
@@ -69,6 +70,8 @@ pub fn paint_snapshot(
                 border_color,
                 border_width: if border_w > 0.0 { border_w } else { 0.0 },
             },
+            matrix: Affine2::IDENTITY,
+            clip: None,
         });
     }
     out
@@ -118,6 +121,7 @@ fn emit_text(
         y: rect.y + inset_y,
         glyphs: shaped.glyphs.into(),
         color,
+        matrix: Affine2::IDENTITY,
     });
 }
 
@@ -129,12 +133,23 @@ fn emit_text(
 /// seam). Transforms ride along as raw strings until M7 parses
 /// them into matrices; the store/update path is already uniform-
 /// only.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CompositeUniform {
     /// `opacity` clamped to 0..=1 (1.0 = fully opaque, the default).
     pub alpha: f32,
     /// Raw `transform` text, if any (M7 parses it into a matrix).
     pub transform: Option<String>,
+    /// Cached origin-relative own matrix parsed from the static
+    /// style lists (M7). Identity for untransformed nodes; the
+    /// splice composes it with the ancestors' matrices, and live
+    /// animation overrides replace it per frame.
+    pub matrix: Affine2,
+}
+
+impl Default for CompositeUniform {
+    fn default() -> Self {
+        Self::neutral()
+    }
 }
 
 impl CompositeUniform {
@@ -142,12 +157,11 @@ impl CompositeUniform {
     /// `opacity`: a fully transparent node still occupies a chunk
     /// slot (its box fragment is cached); the alpha is applied at
     /// composition (see [`PaintCache::paint`]).
-    fn of(style: &ComputedStyle) -> Self {
-        // Default alpha is 1.0, but `#[derive(Default)]` gives 0.0 —
-        // constructed explicitly here and in `default_uniform`.
+    fn of(style: &ComputedStyle, rect: &Rect) -> Self {
         Self {
             alpha: style.opacity.clamp(0.0, 1.0),
             transform: style.transform.clone(),
+            matrix: crate::anim::style_matrix(style, *rect),
         }
     }
 
@@ -156,6 +170,7 @@ impl CompositeUniform {
         Self {
             alpha: 1.0,
             transform: None,
+            matrix: Affine2::IDENTITY,
         }
     }
 }
@@ -196,6 +211,11 @@ struct NodeChunk {
     /// Composite uniform (alpha + raw transform text). Lives in
     /// the same cache entry as the chunk it composites.
     uniform: CompositeUniform,
+    /// M7 perf: cached `overflow: hidden` on either axis (style at
+    /// build time, refreshed in the uniform pass) so the splice
+    /// never has to probe the styles map per node — at 100k nodes
+    /// two hash probes/node were most of a 27 ms compose.
+    clips_children: bool,
 }
 
 impl NodeChunk {
@@ -205,13 +225,20 @@ impl NodeChunk {
 
     /// Splice this chunk into `out` at the node's current `rect`,
     /// folding the composite alpha into template colors.
-    fn splice_into(&self, rect: &crate::Rect, out: &mut Vec<DrawCmd>) {
-        let alpha = self.uniform.alpha;
+    fn splice_into(
+        &self,
+        rect: &crate::Rect,
+        world: Affine2,
+        clip: Option<(f32, f32, f32, f32)>,
+        alpha: f32,
+        out: &mut Vec<DrawCmd>,
+    ) {
         if let Some(DrawCmd::TextRun {
             x,
             y,
             glyphs,
             color,
+            matrix: _,
         }) = &self.text_cmd
         {
             let mut c = *color;
@@ -222,6 +249,7 @@ impl NodeChunk {
                     y: rect.y + *y,
                     glyphs: Arc::clone(glyphs),
                     color: c,
+                    matrix: world,
                 });
             }
         }
@@ -247,6 +275,8 @@ impl NodeChunk {
                     border_color,
                     border_width: style.border_width,
                 },
+                matrix: world,
+                clip,
             });
         }
     }
@@ -303,6 +333,12 @@ pub struct PaintCache {
     /// frame composes exactly once, even when layout moved a box
     /// under a stationary pointer).
     composes: u64,
+    /// World matrices from the last compose (M7): node -> matrix
+    /// mapping its layout coords to window coords (identity for
+    /// untransformed subtrees). Populated only for nodes on a
+    /// transformed chain so the common case costs nothing; the
+    /// pipeline feeds this to hit testing's inverse transform.
+    world_matrices: HashMap<NodeId, Affine2>,
 }
 
 impl PaintCache {
@@ -318,6 +354,12 @@ impl PaintCache {
     /// Full display-list compositions so far.
     pub fn composes(&self) -> u64 {
         self.composes
+    }
+
+    /// World matrices from the last compose (transformed nodes
+    /// only — absence means identity).
+    pub fn world_matrices(&self) -> &HashMap<NodeId, Affine2> {
+        &self.world_matrices
     }
 
     /// The current composite uniform for a node (alpha + raw
@@ -376,6 +418,10 @@ impl PaintCache {
     /// for `dirty` nodes, then splice all chunks in `order`
     /// (preorder) at current rects. Output matches
     /// [`paint_snapshot`] for the same inputs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paint consumes the pipeline's whole frame state (arena, styles, rects, order, dirty set, engine, animation overrides); bundling would churn every call site"
+    )]
     pub fn paint(
         &mut self,
         arena: &NodeArena,
@@ -384,6 +430,7 @@ impl PaintCache {
         order: &[NodeId],
         dirty: &std::collections::HashSet<NodeId>,
         engine: &mut TextEngine,
+        overrides: &HashMap<NodeId, HashMap<String, AnimValue>>,
     ) -> Vec<DrawCmd> {
         self.composes += 1;
         // Rebuild pass (M6.1): iterate the DIRTY SET, not the whole
@@ -427,16 +474,23 @@ impl PaintCache {
             let Some(style) = styles.get(&id) else {
                 continue;
             };
-            let uni = CompositeUniform::of(style);
+            let Some(rect) = rects.get(&id) else {
+                continue;
+            };
+            let clips = style.overflow_x == rs_style::Overflow::Hidden
+                || style.overflow_y == rs_style::Overflow::Hidden;
+            let uni = CompositeUniform::of(style, rect);
             if let Some(chunk) = self.chunks.get_mut(&id)
-                && chunk.uniform != uni
+                && (chunk.uniform != uni || chunk.clips_children != clips)
             {
                 chunk.uniform.clone_from(&uni);
+                chunk.clips_children = clips;
                 let i = id.index as usize;
                 if let Some(Some((generation, indexed))) = self.by_index.get_mut(i)
                     && *generation == id.generation
                 {
                     indexed.uniform = uni;
+                    indexed.clips_children = clips;
                 }
             }
         }
@@ -459,6 +513,22 @@ impl PaintCache {
             }
         }
         let mut out = Vec::with_capacity(self.chunks.len());
+        // M7 splice folding: walk the preorder once, carrying each
+        // node's ancestor chain (world matrix + overflow clip) on
+        // a stack keyed by depth. The common case (no transforms,
+        // no clipping ancestors) takes the identity fast path —
+        // zero allocation, zero hashing beyond the indexed reads.
+        let mut frame_world: HashMap<NodeId, Affine2> = HashMap::new();
+        // Stack of (world matrix, clip pushed down to children) by
+        // depth. Depth is tracked incrementally from the preorder
+        // shape itself: after the root (depth 0), consecutive
+        // same-parent siblings share the previous node's depth; a
+        // node whose parent is not the previous node must be
+        // deeper (push) or shallower (pop until the stack top is
+        // its parent) — resolved by parent identity, no walk.
+        type SpliceFrame = (NodeId, Affine2, Option<(f32, f32, f32, f32)>);
+        let mut stack: Vec<SpliceFrame> = Vec::new();
+        let any_overrides = !overrides.is_empty();
         for &id in order {
             let Some(chunk) = self.indexed(id) else {
                 continue;
@@ -467,8 +537,58 @@ impl PaintCache {
                 Some(Some((generation, r))) if *generation == id.generation => *r,
                 _ => continue,
             };
-            chunk.splice_into(&rect, &mut out);
+            let parent = arena.get(id).and_then(|n| n.parent);
+            match parent {
+                None => stack.clear(),
+                Some(p) => {
+                    while !stack.is_empty() && stack.last().is_some_and(|(pid, _, _)| *pid != p) {
+                        stack.pop();
+                    }
+                }
+            }
+            let (parent_world, parent_clip) = stack
+                .last()
+                .map_or((Affine2::IDENTITY, None), |(_, w, c)| (*w, *c));
+            // Probes only when overrides exist at all (the common
+            // no-animation frame skips both hash lookups); the clip
+            // test reads the chunk-cached flag, never the map.
+            let ov = if any_overrides {
+                overrides.get(&id)
+            } else {
+                None
+            };
+            let own = if ov.is_some() {
+                match styles.get(&id) {
+                    Some(st) => crate::anim::effective_matrix(st, rect, ov, chunk.uniform.matrix),
+                    None => chunk.uniform.matrix,
+                }
+            } else {
+                chunk.uniform.matrix
+            };
+            let world = if own.is_identity() {
+                parent_world
+            } else {
+                parent_world.mul(own)
+            };
+            let mut child_clip = parent_clip;
+            if chunk.clips_children {
+                let aabb = transform_rect_aabb(rect, world);
+                child_clip = Some(match parent_clip {
+                    Some(c) => intersect_clip(c, aabb),
+                    None => aabb,
+                });
+            }
+            if !world.is_identity() {
+                frame_world.insert(id, world);
+            }
+            let alpha = match ov.and_then(|o| o.get("opacity")) {
+                Some(AnimValue::Number(n)) => n.clamp(0.0, 1.0),
+                _ => chunk.uniform.alpha,
+            };
+            chunk.splice_into(&rect, world, parent_clip, alpha, &mut out);
+            stack.push((id, world, child_clip));
         }
+        self.world_matrices = frame_world;
         out
     }
 
@@ -485,8 +605,38 @@ impl PaintCache {
     ) -> Vec<DrawCmd> {
         let order = arena.preorder();
         let dirty: std::collections::HashSet<NodeId> = order.iter().copied().collect();
-        self.paint(arena, styles, rects, &order, &dirty, engine)
+        let no_overrides = HashMap::new();
+        self.paint(arena, styles, rects, &order, &dirty, engine, &no_overrides)
     }
+}
+
+/// Axis-aligned bounding box of `rect` under `m` (world-space
+/// clip for a transformed overflow:hidden ancestor).
+fn transform_rect_aabb(rect: Rect, m: Affine2) -> (f32, f32, f32, f32) {
+    let corners = [
+        (rect.x, rect.y),
+        (rect.x + rect.width, rect.y),
+        (rect.x, rect.y + rect.height),
+        (rect.x + rect.width, rect.y + rect.height),
+    ];
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (cx, cy) in corners {
+        let (wx, wy) = m.apply(cx, cy);
+        min_x = min_x.min(wx);
+        max_x = max_x.max(wx);
+        min_y = min_y.min(wy);
+        max_y = max_y.max(wy);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+fn intersect_clip(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let x = a.0.max(b.0);
+    let y = a.1.max(b.1);
+    let r = a.2.min(b.2);
+    let bo = a.3.min(b.3);
+    (x, y, r.max(x), bo.max(y))
 }
 
 /// Does the node's current (kind, style, rect size) still produce
@@ -582,6 +732,8 @@ fn rect_cmd_of(style: &ComputedStyle, rect: &Rect) -> Option<DrawCmd> {
             border_color: style.border_color,
             border_width: if border_w > 0.0 { border_w } else { 0.0 },
         },
+        matrix: Affine2::IDENTITY,
+        clip: None,
     })
 }
 
@@ -622,6 +774,7 @@ fn build_chunk(
         y: key.inset_y,
         glyphs: Arc::clone(&glyphs),
         color: key.color,
+        matrix: Affine2::IDENTITY,
     });
     NodeChunk {
         text_key,
@@ -629,6 +782,8 @@ fn build_chunk(
         rect_cmd: rect_cmd_of(style, rect),
         text_cmd,
         uniform: CompositeUniform::neutral(),
+        clips_children: style.overflow_x == rs_style::Overflow::Hidden
+            || style.overflow_y == rs_style::Overflow::Hidden,
     }
 }
 
@@ -654,7 +809,7 @@ mod tests {
         let root = a.create(NodeKind::element("div").with_classes(&["card"]), None);
         let _item = a.create(NodeKind::element("div").with_classes(&["item"]), Some(root));
         let css = ".card{display:flex;gap:12px;padding:16px;width:400px;background:#302f4e;border-radius:8px} .item{width:100px;height:40px;background:#4f46e5}";
-        let (rules, w) = parse_stylesheet(css, "p.css");
+        let (rules, w, _kf) = parse_stylesheet(css, "p.css");
         assert!(w.is_empty(), "{w:?}");
         let styles = compute_styles(&a, &rules);
         let mut engine = TextEngine::new();
@@ -685,7 +840,7 @@ mod tests {
             Some(root),
         );
         let css = ".card{display:flex;gap:12px;padding:16px;width:400px;background:#302f4e;border-radius:8px;color:#ffffff} .btn{width:100px;height:40px;background:#4f46e5}";
-        let (rules, w) = parse_stylesheet(css, "p.css");
+        let (rules, w, _kf) = parse_stylesheet(css, "p.css");
         assert!(w.is_empty(), "{w:?}");
         let styles = compute_styles(&a, &rules);
         let mut engine = TextEngine::new();
@@ -729,7 +884,7 @@ mod tests {
         let mut a = NodeArena::new();
         let root = a.create(NodeKind::element("div").with_classes(&["card"]), None);
         let css = ".card{width:200px;height:80px;background:#302f4e}";
-        let (rules, w) = parse_stylesheet(css, "p.css");
+        let (rules, w, _kf) = parse_stylesheet(css, "p.css");
         assert!(w.is_empty(), "{w:?}");
         let mut styles = compute_styles(&a, &rules);
         let mut engine = TextEngine::new();
@@ -743,7 +898,15 @@ mod tests {
         styles.get_mut(&root).unwrap().opacity = 0.5;
         let dirty: std::collections::HashSet<NodeId> = [root].into_iter().collect();
         let order = a.preorder();
-        let got2 = cache.paint(&a, &styles, &laid.rects, &order, &dirty, &mut engine);
+        let got2 = cache.paint(
+            &a,
+            &styles,
+            &laid.rects,
+            &order,
+            &dirty,
+            &mut engine,
+            &HashMap::new(),
+        );
         assert_eq!(
             cache.fragments_rebuilt(),
             rebuilt,
@@ -769,7 +932,7 @@ mod tests {
         let _label = a.create(NodeKind::Text("Hello".to_string()), Some(root));
         // color inherits into the text node from .card (M2 cascade).
         let css = ".card{width:200px;color:#ffffff;background:#22223a}";
-        let (rules, w) = parse_stylesheet(css, "p.css");
+        let (rules, w, _kf) = parse_stylesheet(css, "p.css");
         assert!(w.is_empty(), "{w:?}");
         let styles = compute_styles(&a, &rules);
         let mut engine = TextEngine::new();

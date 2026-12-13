@@ -46,7 +46,7 @@ fn scene(
     for _ in 0..3 {
         arena.create(NodeKind::element("div").with_classes(&["item"]), Some(root));
     }
-    let (rules, warnings) = parse_stylesheet(CSS, "rs_layout.css");
+    let (rules, warnings, _kf) = parse_stylesheet(CSS, "rs_layout.css");
     for warning in &warnings {
         eprintln!("{warning}");
     }

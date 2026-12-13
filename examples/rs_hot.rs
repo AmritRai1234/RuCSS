@@ -76,7 +76,7 @@ fn apply_reload_text(
     engine: &mut rs::render::text::TextEngine,
 ) {
     let start = Instant::now();
-    let (rules, warnings) = parse_stylesheet(text, css_file);
+    let (rules, warnings, _kf) = parse_stylesheet(text, css_file);
     let fatal = warnings
         .iter()
         .find(|w| rs_dev::overlay::CssErrorInfo::is_error_warning(w));
@@ -130,7 +130,7 @@ fn main() {
     let (arena, _card) = build_arena();
     let mut engine0 = rs::render::text::TextEngine::new();
     let initial_text = std::fs::read_to_string(&css_path).unwrap_or_default();
-    let (rules, warnings) = parse_stylesheet(&initial_text, &css_file);
+    let (rules, warnings, _kf) = parse_stylesheet(&initial_text, &css_file);
     for w in &warnings {
         eprintln!("css: {w}");
     }

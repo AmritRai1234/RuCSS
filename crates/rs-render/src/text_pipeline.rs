@@ -529,6 +529,7 @@ pub fn compile_text(
                 y,
                 glyphs,
                 color,
+                matrix,
             } = cmd
             else {
                 continue;
@@ -562,6 +563,16 @@ pub fn compile_text(
                 // swash `top` is up-positive from the baseline).
                 let pen_x = (x + g.x) * scale;
                 let pen_y = (y + g.y) * scale;
+                // M7: bake the run's composite matrix into the quad
+                // corners (physical). The glyph *bitmap* is not
+                // re-rasterized under rotation — glyphs rotate with
+                // the quad, standard for UI text compositing; the
+                // atlas stays keyed by untransformed size.
+                let xform = |lx: f32, ly: f32| {
+                    let inv_s = 1.0 / scale.max(f32::MIN_POSITIVE);
+                    let (wx, wy) = matrix.apply(lx * inv_s, ly * inv_s);
+                    (wx * scale, wy * scale)
+                };
                 let qx = pen_x + entry.left as f32;
                 let qy = pen_y - entry.top as f32;
                 let qw = entry.width as f32;
@@ -576,6 +587,11 @@ pub fn compile_text(
                     (qx, qy + qh, u0, v1),
                     (qx + qw, qy + qh, u1, v1),
                 ];
+                let corners: [(f32, f32, f32, f32); 4] = std::array::from_fn(|i| {
+                    let (px, py, u, v) = corners[i];
+                    let (tx, ty) = xform(px, py);
+                    (tx, ty, u, v)
+                });
                 for &i in &[0usize, 1, 2, 1, 3, 2] {
                     let (px, py, u, v) = corners[i];
                     vertices.push(GlyphVertex {

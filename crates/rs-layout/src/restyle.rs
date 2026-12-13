@@ -118,6 +118,22 @@ pub fn categorize(old: &ComputedStyle, new: &ComputedStyle) -> Option<Category> 
         || old.translate != new.translate
         || old.rotate != new.rotate
         || old.transition != new.transition
+        // M7: animation declarations themselves are composite
+        // bookkeeping — the engine (re)syncs on the frame after
+        // the restyle; changing them never relayouts or repaints.
+        || old.transform_origin != new.transform_origin
+        || old.transition_property != new.transition_property
+        || old.transition_duration != new.transition_duration
+        || old.transition_timing_function != new.transition_timing_function
+        || old.transition_delay != new.transition_delay
+        || old.animation != new.animation
+        || old.animation_name != new.animation_name
+        || old.animation_duration != new.animation_duration
+        || old.animation_timing_function != new.animation_timing_function
+        || old.animation_delay != new.animation_delay
+        || old.animation_iteration_count != new.animation_iteration_count
+        || old.animation_direction != new.animation_direction
+        || old.animation_fill_mode != new.animation_fill_mode
     {
         return Some(Category::Composite);
     }
@@ -209,7 +225,7 @@ mod tests {
     }
 
     fn styles_for(_arena: &NodeArena, css: &str) -> Vec<rs_style::StyleRuleOwned> {
-        let (rules, warnings) = parse_stylesheet(css, "test.css");
+        let (rules, warnings, _kf) = parse_stylesheet(css, "test.css");
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         rules
     }

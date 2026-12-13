@@ -110,7 +110,7 @@ fn main() {
         Some(hint),
     );
 
-    let (rules, warnings) = rs::style::parse_stylesheet(CSS, "rs-form.css");
+    let (rules, warnings, _kf) = rs::style::parse_stylesheet(CSS, "rs-form.css");
     for w in &warnings {
         eprintln!("rs-form css warning: {w}");
     }

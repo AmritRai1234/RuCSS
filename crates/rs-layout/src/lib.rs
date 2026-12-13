@@ -10,6 +10,7 @@
 //! reactive hole bindings); `compute_layout` remains the rebuild
 //! reference the differential fuzz compares against.
 
+pub mod anim;
 pub mod cascade;
 pub mod input;
 pub mod layout;

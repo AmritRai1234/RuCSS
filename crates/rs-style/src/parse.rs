@@ -95,10 +95,23 @@ const INTERPRETED: &[&str] = &[
     "grid-template-rows",
     "box-shadow",
     "transform",
+    "transform-origin",
     "scale",
     "translate",
     "rotate",
     "transition",
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+    "animation",
+    "animation-name",
+    "animation-duration",
+    "animation-timing-function",
+    "animation-delay",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
 ];
 
 /// Real CSS properties whose values are preserved by the cascade but
@@ -189,9 +202,20 @@ pub struct Declaration {
     pub important: bool,
 }
 
+/// One `@keyframes` block (M7): name + (offset, declarations)
+/// stops, offsets in 0..=1 (`from`=0, `to`=1).
+#[derive(Clone, Debug)]
+pub struct KeyframesRule {
+    pub name: String,
+    pub stops: Vec<(f32, Vec<Declaration>)>,
+}
+
 /// Parse a stylesheet. Never panics/errors on bad input: on total
 /// parse failure returns no rules and one warning.
-pub fn parse_stylesheet(code: &str, filename: &str) -> (Vec<StyleRuleOwned>, Vec<CssWarning>) {
+pub fn parse_stylesheet(
+    code: &str,
+    filename: &str,
+) -> (Vec<StyleRuleOwned>, Vec<CssWarning>, Vec<KeyframesRule>) {
     let warnings = Arc::new(RwLock::new(Vec::new()));
     let options = ParserOptions {
         filename: filename.to_string(),
@@ -212,6 +236,7 @@ pub fn parse_stylesheet(code: &str, filename: &str) -> (Vec<StyleRuleOwned>, Vec
                     column: e.loc.as_ref().map_or(1, |l| l.column),
                     message: format!("stylesheet parse failed: {e}"),
                 }],
+                Vec::new(),
             );
         }
     };
@@ -228,8 +253,15 @@ pub fn parse_stylesheet(code: &str, filename: &str) -> (Vec<StyleRuleOwned>, Vec
         .unwrap_or_default();
 
     let mut rules = Vec::new();
-    collect_rules(&sheet.rules.0, filename, &mut rules, &mut out);
-    (rules, out)
+    let mut keyframes = Vec::new();
+    collect_rules(
+        &sheet.rules.0,
+        filename,
+        &mut rules,
+        &mut out,
+        &mut keyframes,
+    );
+    (rules, out, keyframes)
 }
 
 fn warning_from<'i>(
@@ -253,6 +285,7 @@ fn collect_rules(
     filename: &str,
     rules: &mut Vec<StyleRuleOwned>,
     warnings: &mut Vec<CssWarning>,
+    keyframes: &mut Vec<KeyframesRule>,
 ) {
     for rule in css_rules {
         match rule {
@@ -263,9 +296,29 @@ fn collect_rules(
             // media rules without a matching environment don't apply
             // — so we intentionally skip the body here. @keyframes is
             // M7. Everything else (import/font-face/…) is ignored.
+            CssRule::Keyframes(kf) => {
+                let name = match &kf.name {
+                    lightningcss::rules::keyframes::KeyframesName::Ident(id) => id.0.to_string(),
+                    lightningcss::rules::keyframes::KeyframesName::Custom(n) => n.to_string(),
+                };
+                let mut stops = Vec::new();
+                for frame in &kf.keyframes {
+                    let mut decls = Vec::new();
+                    flatten_block(&frame.declarations, filename, 1, warnings, &mut decls);
+                    for sel in &frame.selectors {
+                        let off = match sel {
+                            lightningcss::rules::keyframes::KeyframeSelector::Percentage(p) => p.0,
+                            lightningcss::rules::keyframes::KeyframeSelector::From => 0.0,
+                            lightningcss::rules::keyframes::KeyframeSelector::To => 1.0,
+                            lightningcss::rules::keyframes::KeyframeSelector::TimelineRangePercentage(_) => continue,
+                        };
+                        stops.push((off.clamp(0.0, 1.0), decls.clone()));
+                    }
+                }
+                keyframes.push(KeyframesRule { name, stops });
+            }
             CssRule::Media(_)
             | CssRule::Supports(_)
-            | CssRule::Keyframes(_)
             | CssRule::Import(_)
             | CssRule::FontFace(_)
             | CssRule::Page(_)
@@ -479,7 +532,7 @@ mod tests {
 
     #[test]
     fn bad_css_never_panics_and_warns_with_location() {
-        let (rules, warnings) = parse_stylesheet(".a { widtth: 10px; color red }", "bad.css");
+        let (rules, warnings, _kf) = parse_stylesheet(".a { widtth: 10px; color red }", "bad.css");
         // Rule may exist with the valid declaration dropped; the key
         // contract: no crash, at least one warning carrying filename.
         assert!(!warnings.is_empty(), "expected warnings, got none");
@@ -492,7 +545,7 @@ mod tests {
     fn error_vs_warning_levels() {
         // M4 two-level definition: lightningcss parse errors are
         // Error level; unknown properties are Warning level.
-        let (_r, w) = parse_stylesheet(".a { frobnicate: 3; width: 12px; }", "x.css");
+        let (_r, w, _kf) = parse_stylesheet(".a { frobnicate: 3; width: 12px; }", "x.css");
         assert!(
             w.iter()
                 .any(|x| x.level == CssLevel::Warning && x.message.contains("frobnicate")),
@@ -503,7 +556,7 @@ mod tests {
             "unknown prop must not be an error: {w:?}"
         );
 
-        let (_r, w2) = parse_stylesheet("{{{{ not css at all ;;", "x.css");
+        let (_r, w2, _kf) = parse_stylesheet("{{{{ not css at all ;;", "x.css");
         assert!(
             w2.iter().any(|x| x.level == CssLevel::Error),
             "garbage must be Error level: {w2:?}"
@@ -512,7 +565,7 @@ mod tests {
 
     #[test]
     fn unknown_property_warns_but_known_rules_survive() {
-        let (rules, warnings) = parse_stylesheet(
+        let (rules, warnings, _kf) = parse_stylesheet(
             ".a { frobnicate: 3; width: 12px; } .b { height: 4px; }",
             "x.css",
         );
