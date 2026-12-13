@@ -79,3 +79,54 @@ jobs:
             exit 1
           fi
           echo "OK: no panic=abort anywhere (default unwind)"
+
+  # Build-only jobs for the other two M10 desktop platforms (M6.1
+  # follow-up 3): compiling the workspace + examples on Windows and
+  # macOS now catches platform breakage while it is cheap. GPU /
+  # pixel tests are skipped there (headless runners, no display).
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+      - name: cargo build (workspace + examples)
+        run: cargo build --workspace --examples
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+      - name: cargo build (workspace + examples)
+        run: cargo build --workspace --examples
+
+  # Watcher flake loop (M6.1 follow-up 1): the rs-dev watcher suite
+  # under repetition; a fixed-count loop catches the ~1-in-20 race
+  # that a single pass misses. Not parallel-competing with the gates
+  # job (own runner) so load doesn't change the timing profile.
+  watcher-loop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+      - name: rs-dev watcher suite x50
+        run: |
+          for i in $(seq 1 50); do
+            cargo test -p rs-dev --features rs-dev/hot-reload --lib watch >/dev/null 2>&1 || { echo "::error::watcher suite failed on iteration $i"; cargo test -p rs-dev --features rs-dev/hot-reload --lib watch; exit 1; }
+          done
+          echo "watcher suite: 50/50 clean"

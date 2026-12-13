@@ -108,6 +108,14 @@ pub struct LayoutTree {
     /// missing memo) forces the full Taffy pass — the fast path is
     /// an optimization over `compute`, never a second semantics.
     style_dirty: bool,
+    /// Kill switch for the measure-stable swap fast path (M6.1
+    /// follow-up 2): when false, `compute` always takes the full
+    /// Taffy pass. The differential fuzz runs both modes against
+    /// the rebuild reference, so a swap bug shows up as a
+    /// mode divergence without disabling the optimization in
+    /// production. Also the escape hatch if the swap misbehaves
+    /// on some tree shape in the wild.
+    swap_enabled: bool,
 }
 
 /// Memoized measure input/output for one text node.
@@ -140,6 +148,7 @@ impl LayoutTree {
             rects_available: (0.0, 0.0),
             dirty_snapshot: std::collections::HashSet::new(),
             style_dirty: false,
+            swap_enabled: true,
         };
         lt.tree.disable_rounding();
         if let Some(root) = arena.root() {
@@ -274,8 +283,19 @@ impl LayoutTree {
         // Structural reconciliation invalidates the measure-stable
         // fast path for this pass: rects no longer describe the
         // tree shape the swap assumes. (The full Taffy pass below
-        // re-fills them via the rects refresh.)
+        // re-fills them.) It must ALSO invalidate the incremental
+        // rects refresh: `refresh_rects` prunes a subtree whose
+        // stored root rect matches its fresh rect, which is only
+        // sound when membership is unchanged — after a reparent
+        // the root rect can coincide while descendants still hold
+        // pre-move offsets (M6.1 follow-up 2 fuzz, seed
+        // 0x6283e14666e2ac18 step 38: child kept y=100.8 after its
+        // subtree moved to y=19.2). Clearing here forces the
+        // full accumulate on this pass; later passes refresh
+        // incrementally again.
         self.style_dirty = true;
+        self.rects_valid = false;
+        self.rects.clear();
         // Prune memo entries for arena-dead ids (slot reuse must
         // not resurrect a stale size under a recycled NodeId).
         self.measure_memo.retain(|id, _| arena.get(*id).is_some());
@@ -531,6 +551,17 @@ impl LayoutTree {
     /// `available` is the definite root size, same as
     /// `compute_layout`. Visits reported in
     /// [`TreeLayout::nodes_visited`].
+    /// Enable/disable the measure-stable swap fast path
+    /// (default: enabled). See the `swap_enabled` field docs.
+    pub fn set_swap_enabled(&mut self, on: bool) {
+        self.swap_enabled = on;
+    }
+
+    /// Whether the swap fast path is active.
+    pub fn swap_enabled(&self) -> bool {
+        self.swap_enabled
+    }
+
     pub fn compute(
         &mut self,
         arena: &NodeArena,
@@ -564,7 +595,8 @@ impl LayoutTree {
         // the swap is exactly the "no style changed" case, and
         // next pass must re-evaluate the probe against the rects
         // the swap just committed.
-        if self.measure_stable_dirty(arena, styles, available)
+        if self.swap_enabled
+            && self.measure_stable_dirty(arena, styles, available)
             && let Some(swapped) = self.compute_stable_swap(arena, styles, engine, available)
         {
             return swapped;

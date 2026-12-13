@@ -898,3 +898,44 @@ wall-clock is ~32× faster at 100k and trivial at spec scale.
    the new release-scaling step. The builder cannot poll
    GitHub Actions (no `gh`) — first-run results must be pasted
    from the Actions tab.
+
+## M6.1 follow-ups (before M7)
+
+1. **Watcher flake root-caused and fixed.** The `plain_write`
+   test's `wait_for` took the *last* queued event and asserted on
+   it; a save can legitimately produce a stale-read delivery
+   first (debounce window drains, a straggler event lands, a
+   second read follows), so under load the asserted event could
+   be the stale one. Fixes: the debouncer re-checks for a fresh
+   relevant event immediately before reading (swallow + extend
+   the drain instead of delivering a stale snapshot followed by
+   the correct one), and tests now wait **content-matched**
+   (`wait_for_text(needle)`, 30 s timeout, other events skipped).
+   Evidence: 50/50 clean locally after the fix; CI gains a
+   dedicated `watcher-loop` job running the suite 50×.
+2. **Swap kill-switch + wider fuzz.** `LayoutTree::
+   set_swap_enabled(bool)` (default on). The differential fuzz
+   now runs 20 seeds × 300 steps in *both* modes against the
+   rebuild reference, and every failure prints
+   `seed=… swap=… step=… (op)` — the xorshift sequence is fully
+   determined by the seed, so any failure replays exactly.
+   The wider run immediately caught a real bug at seed
+   `0x6283e14666e2ac18` step 38: after a reparent,
+   `sync_structure` invalidated the swap (`style_dirty`) but
+   left `rects_valid` set with rects describing the *old* tree
+   shape; the incremental `refresh_rects` prune then kept a
+   subtree whose root rect coincided while descendants held
+   pre-move offsets (y 100.8 vs correct 19.2). Fix: the
+   reconcile branch clears `rects` + `rects_valid`, forcing one
+   full accumulate; incremental refresh resumes next pass.
+   Fuzz green 20×300×2 after.
+3. **CI build-only jobs** for Windows and macOS
+   (`cargo build --workspace --examples`, GPU tests skipped) —
+   M10 platform breakage is now caught cheap, early.
+4. **CI first-run results** still need pasting from the Actions
+   tab (builder has no `gh`); the two new jobs amplify that.
+5. **`visual-check.sh`** added at repo root: launches rs-card,
+   rs-layout, rs-text, rs-form, rs-hot in sequence with a
+   per-example checklist (resize, minimize/restore, HiDPI
+   sharpness, idle CPU, form interactions, hot-reload
+   overlay). One command, ~5 minutes, on the user's machine.
