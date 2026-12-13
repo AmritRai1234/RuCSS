@@ -284,6 +284,49 @@ examples, so reproducible builds beat library convention.
   within tolerance at their chosen widths, so this is recorded
   as a known measurement bias, not patched blind.
 
+## M4.2 — text-width bias: harness bug, not engine bias (2026-12-13)
+
+The M4.1 verdict above ("systematic per-gap tracking excess in
+cosmic-text") is **retracted**. The reviewer ordered experiments
+in order — (1) omit `letter_spacing`, try `Shaping::Basic`;
+(2) confirm kerning; (3) Inter text-vs-Display cut; (4) re-run the
+word table. All four were run; none of the engine-side suspects
+was the cause:
+
+- **Inter files are fine:** raw hmtx advances at 16px match
+  cosmic's shaped widths exactly (e.g. "the" = 24.02px), and the
+  bundled faces are the text cut (family "Inter", UPM 2048).
+  Chromium's M4.1 number for "the" (19.547px = 2503 units) matches
+  NO kernable quantity in this font (hmtx sum 3075, no th/he kern
+  pairs exist) — it was a different font entirely.
+- **`letter_spacing` and `Shaping::Basic` are innocent:** widths
+  are identical with the call omitted, with `Shaping::Basic`, and
+  with explicit `kern=1/0/2` Attrs features (harfrust applies GPOS
+  kern by default; this font simply has no pairs for these words).
+- **The real cause was the Chromium harness, twice over:** the
+  text fixtures' `@font-face` used `../../../crates/...` from
+  `tests-references/` (= `/home/crates/...`, nonexistent) AND
+  measured synchronously before any font loaded. Chromium fell
+  back to Noto Sans. With `document.fonts.load(...)` awaited and
+  the path fixed to `../crates/...`, Chromium+Inter agrees with
+  cosmic-text to ~0.01px on all 23 probed words (permanent test
+  `word_widths_match_chromium_loaded_inter`; fixture
+  `tests-references/word-widths.html`). A missing Bold `@font-face`
+  in text-bold made that fixture's load reject; added.
+- **Consequence:** the M3/M3.1 "5-vs-4 lines at 120px" divergence
+  diagnosis also needs correction — its Chromium side measured
+  the fallback font. Re-checked at 120px with Inter loaded:
+  Chromium wraps the test sentence to 4 lines, and our engine
+  produces 4 lines too (`wrapping_line_counts_and_heights_at_
+  several_widths` expects 1/2/4 at 600/200/120px). The greedy-
+  simulation finding (cosmic's breaker is faithful given its
+  advances) stands; the advances were never biased.
+- Fixtures regenerated (expected.json; `text-wrap` height moves
+  80→80 coincidentally at 140px, but all text rects now record
+  real Inter). The two `letter_spacing` production changes that
+  survive (omit the Attrs call when spacing is 0) are behavior-
+  neutral cleanup, kept because `None` is cosmic's own default.
+
 ## M4 — CSS hot reload (2026-12-13)
 
 - **Watch the directory, not the file.** Editors that save via

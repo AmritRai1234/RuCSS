@@ -55,15 +55,13 @@ here with the milestone that will revisit it.
   every CSS edit animates every node (M4 review note). M5's
   restyle already classifies per node, so the flag is
   representable when transitions land.
-- **Cosmic-text per-gap tracking excess (found M4.1):** single
-  glyphs measure ≈ Chromium, but words run +10–23% wide in cosmic
-  (≈ +1.5–2.2px per inter-glyph gap at 16px ≈ 0.1em) despite
-  explicit `letter_spacing(0.0)`. Suspected default tracking in
-  the `Shaping::Advanced` path. Full table in `decisions.md`
-  (M4.1). Text fixtures pass within tolerance at their widths;
-  fix by investigating the letter-spacing default, not a fudge
-  factor. Until fixed, expect ours to wrap slightly earlier than
-  Chromium on tight widths (the M3 5-vs-4 line case). Grid *placement*
+- **~~Cosmic-text per-gap tracking excess (found M4.1)~~ — RESOLVED
+  at M4.2:** retracted. The measured "excess" was the Chromium
+  harness reading a fallback font (bad relative `@font-face` path
+  plus measuring before `document.fonts.load` resolved). With Inter
+  actually loaded, cosmic-text matches Chromium to ~0.01px on all
+  probed words; there was never an engine bias. See the M4.2
+  section in `decisions.md`. Grid *placement*
   properties map to Taffy defaults. Explicit grid *tracks*
   (`grid-template-columns/rows`, incl. `minmax()`/`repeat()`) landed
   with the reference suite below.
@@ -89,11 +87,11 @@ here with the milestone that will revisit it.
   2048² texture with full-repack-on-overflow (fine at UI scale, not a
   paging design); paint resolves `%` padding on text nodes against
   the node's own width (layout itself is exact inside Taffy). The
-  line-breaker diverges from Chromium at some widths (120px:
-  ours 5 lines vs Chromium 4) — diagnosed (M3.1): cosmic's breaker
-  faithfully reproduces greedy wrap from its own advances, so the
-  cause is harfrust vs Chromium advance measurement, not breaker
-  logic; see `docs/decisions.md` (M3/M3.1).
+  line-breaker at 120px was reported as 5-vs-4 (M3.1), but the
+  Chromium side measured a fallback font; re-checked at M4.2 with
+  Inter loaded, both engines take 4 lines. Cosmic's breaker is
+  faithful greedy given its advances; see `docs/decisions.md`
+  (M3/M3.1, corrected at M4.2).
 - **`overflow-wrap` / `word-break` unsupported (M3.1):**
   `overflow-wrap` is not parsed at all (falls to the unknown-property
   warning path); `word-break` is in the known-but-uninterpreted list

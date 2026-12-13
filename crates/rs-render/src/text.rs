@@ -238,10 +238,12 @@ impl TextEngine {
         // cosmic-text's letter_spacing is in EM units (verified:
         // 1.0 adds ~font_size px per glyph); TextStyle carries CSS
         // px, so convert. (Width goes non-monotonic otherwise.)
-        let attrs = Attrs::new()
+        let mut attrs = Attrs::new()
             .family(Family::Name("Inter"))
-            .weight(Weight(style.font_weight))
-            .letter_spacing(style.letter_spacing / style.font_size.max(0.1));
+            .weight(Weight(style.font_weight));
+        if style.letter_spacing != 0.0 {
+            attrs = attrs.letter_spacing(style.letter_spacing / style.font_size.max(0.1));
+        }
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(align.cosmic()));
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -460,5 +462,60 @@ mod tests {
             at_1x.height
         );
         assert!(!at_2x.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod word_width_tests {
+    use super::*;
+
+    /// M4.2: word widths vs Chromium with the bundled Inter actually
+    /// loaded (`document.fonts.load` awaited; see
+    /// tests-references/word-widths.html). The M4.1 table measured
+    /// Chromium's fallback font, not Inter — the old fixtures used a
+    /// wrong relative @font-face path AND measured synchronously.
+    /// With Inter loaded both engines agree to ~0.01px.
+    #[test]
+    fn word_widths_match_chromium_loaded_inter() {
+        let cases: &[(&str, f32)] = &[
+            ("the", 24.031),
+            ("quick", 41.063),
+            ("brown", 47.406),
+            ("fox", 23.422),
+            ("jumps", 45.594),
+            ("over", 33.313),
+            ("lazy", 30.688),
+            ("dog", 29.203),
+            ("and", 28.234),
+            ("runs", 33.391),
+            ("far", 20.688),
+            ("away", 39.828),
+            ("hello", 36.141),
+            ("world", 42.344),
+            ("RuSS", 40.297),
+            ("framework", 81.438),
+            ("repaint", 52.594),
+            ("i", 3.875),
+            ("W", 15.766),
+            ("m", 14.016),
+            ("ill", 11.625),
+            ("mim", 31.906),
+            ("WW", 31.922),
+        ];
+        let style = TextStyle {
+            font_size: 16.0,
+            font_weight: 400,
+            line_height: 19.2,
+            letter_spacing: 0.0,
+        };
+        let mut engine = TextEngine::new();
+        for (word, expected) in cases {
+            let shaped = engine.shape(word, style, TextAlign::Start, f32::INFINITY);
+            assert!(
+                (shaped.width - expected).abs() <= 1.0,
+                "{word}: cosmic {:.3} vs Chromium {expected}",
+                shaped.width
+            );
+        }
     }
 }
