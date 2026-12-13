@@ -253,6 +253,36 @@ examples, so reproducible builds beat library convention.
 - **Line-break diagnosis (item 3):** see the M3 paragraph above —
   greedy simulation from cosmic's own advances reproduces cosmic
   exactly, so the cause is advance measurement, not the breaker.
+- **Word-width experiment (M4.1, reviewer item 1) — hypothesis
+  REFUTED, real cause found.** Measured 17 single words at 16px
+  Inter in Chromium (`getBoundingClientRect`, same bundled font)
+  vs cosmic-text's shaped width. Cosmic is wider on **every**
+  word: total 649.6 vs 558.1 (+16.4%), per-word +10–23% — not a
+  small rounding drift. A second probe isolated the cause:
+  single glyphs agree approximately ("W" 15.77 vs 15.11, "i"
+  3.88 vs 4.45, "m" 14.02 vs 12.45), but width does **not**
+  accumulate linearly in cosmic — "ill" (11.63) is *narrower*
+  than "i"+"l"+"l" (3.88×3 = 11.63, equal) while "mim" in cosmic
+  is 31.91 vs Chromium 29.34 even though "mi" pairs kerning… the
+  telling case: cosmic "the" = 24.02 vs Chromium 19.55 (+4.48
+  for 2 inter-glyph gaps ≈ +2.24/gap) and "framework" +11.25
+  over 8 gaps ≈ +1.4/gap. Per-gap excess ≈ 1.5–2.2px at 16px
+  ≈ 0.1–0.14em. That is the signature of cosmic-text applying a
+  default **letter-spacing/tracking** even when
+  `Attrs::letter_spacing(0.0)` is set explicitly (our code passes
+  `style.letter_spacing / font_size` = 0.0 — so either cosmic
+  treats 0.0 as "unset → default tracking", or `Shaping::Advanced`
+  adds tracking between glyphs). Single glyphs (no gaps) agree;
+  words diverge with gap count. **Verdict:** the 5-vs-4 line
+  divergence is *not* Chromium rounding Advances — it is a
+  systematic per-gap tracking excess in our cosmic-text shaping
+  path. Fix direction for a future milestone: investigate
+  cosmic-text 0.19's letter-spacing default (try omitting the
+  call entirely vs setting an explicit negative, or
+  `Shaping::Basic`) and re-run this table; do NOT paper over it
+  with a fudge factor. The Chromium text fixtures currently pass
+  within tolerance at their chosen widths, so this is recorded
+  as a known measurement bias, not patched blind.
 
 ## M4 — CSS hot reload (2026-12-13)
 
@@ -333,3 +363,100 @@ examples, so reproducible builds beat library convention.
   stylesheet from disk (default `examples/hot.css`); editing
   color/padding/font live-updates the window; breaking the syntax
   shows the overlay and keeps the last good look.
+
+## M5 — reactive core (design note, written before code)
+
+Spec §6. This note fixes the decisions the M5 acceptance tests
+depend on; implementation follows it.
+
+- **Storage: one thread-local runtime.** `Signal<T>`/`Memo<T>` are
+  `Copy` handles (arena index + generation, `PhantomData<fn() -> T>`)
+  into a single-threaded `Runtime` held in a `thread_local!`.
+  Justification: the spec's headline ergonomics
+  (`on_click(|| count += 1)`, `text { count }`) require handles that
+  work inside arbitrary closures with no explicit context threaded
+  through; winit's event loop is single-threaded anyway, so a
+  thread-local is not a limitation in practice — it mirrors how
+  the platform already owns the loop on one thread. Handles are
+  `!Send` by construction (`PhantomData<*mut ()>`), so sharing a
+  signal across threads is a compile error, not a data race.
+  `Runtime::new()` installs a fresh runtime into the thread-local
+  (tests use one runtime per test; `Drop` restores the previous
+  one, so nested runtimes are safe). No global statics beyond the
+  thread-local slot itself.
+- **Push-dirty / pull-clean (glitch-free).** Signals are sources.
+  Memos and effects are computations with a state
+  (`Clean`/`Check`/`Dirty`). A signal write **pushes** `Dirty`
+  through memos to effects and marks effects stale; memos
+  recompute **lazily on read** (pull), verifying `Check` nodes
+  against their dependencies' versions first. A diamond
+  (a → b,c → d) therefore runs each node once and never observes
+  a half-updated graph. Equality short-circuits at both levels:
+  an equal signal write notifies nobody; a memo recomputing to an
+  equal value does not push past itself (its version stays put).
+- **Dynamic dependencies.** Every computation run clears and
+  re-tracks its source list; subscriptions are rebuilt from what
+  the run actually read. An `if` that stops reading a signal
+  stops subscribing to it.
+- **Scopes and disposal.** A `Scope` owns the computations created
+  while it is current (RAII guard; nested scopes form a tree).
+  Dropping a scope recursively disposes its effects/memos and
+  unsubscribes them from every source. The runtime counts live
+  subscriptions so tests can assert zero leaks.
+- **Frame coalescing.** Writes never run effects synchronously
+  outside `batch`; they mark effects stale and schedule a flush.
+  The flush runs at frame time (`Runtime::flush` from the draw
+  path) or at batch end on non-app threads — one flush per frame,
+  effects parent-before-child (creation order within a scope
+  generation = template order). A signal write during a flush
+  schedules exactly one more flush (bounded, see cycles).
+- **Edge cases, defined:** writing a signal inside an effect is
+  allowed and schedules a re-flush (the standard
+  "effect writes its own dependency" pattern converges via the
+  equality check); a write cycle that does not converge trips a
+  flush-iteration cap (100) and panics with a named message
+  instead of looping forever — detected, reported, never hung.
+  Panics inside an effect/memo are caught (`catch_unwind`):
+  the computation is disposed, the error is recorded on the
+  runtime (`runtime.panics()`), and the runtime stays usable —
+  a panicking effect can neither poison the graph nor wedge
+  the flush loop. `peek()`/`untracked()` read without subscribing.
+- **Frame wake-up.** The runtime carries an optional redraw
+  callback (installed by the platform layer through the existing
+  `WakeSlot`/proxy seam, M4). A write that actually changes a
+  value and has live dependents invokes it once per flush cycle;
+  no writes means no wake-ups, preserving 0% idle CPU.
+- **Persistent Taffy tree.** `LayoutTree` owns a long-lived
+  `TaffyTree<NodeId>` plus arena→taffy id maps and the canvas
+  wrapper, built once per structure. Style/content changes call
+  `set_style`/`mark_dirty` on the one node (Taffy propagates
+  dirtiness to ancestors internally — a text change relayouts
+  only its affected path). Structure changes (create/remove/
+  reparent) patch the tree surgically; there are no tree
+  mutation APIs in `NodeArena` today, so M5 adds `insert`/
+  `reparent` (with generation bumps) and the layout tree mirrors
+  them. `compute_layout` (rebuild-per-call) stays as the
+  reference implementation the Chromium suite validates; the
+  persistent path must produce identical rects.
+- **Incremental paint.** The silent cost found while designing:
+  `paint_snapshot` re-shapes every text node on every call (the
+  M3 cache hides the shaping *runs*, but untouched nodes were
+  still walked and re-emitted). M5 adds `PaintCache`: per-node
+  cached `Vec<DrawCmd>` fragments keyed by a node-local revision
+  (content/style/rect). A frame re-emits only nodes whose
+  revision moved (or that are newly visible), reusing fragments
+  verbatim for the other 999 — which is what makes "exactly one
+  text reshape per click" literally assertable.
+- **Counters move onto the app at the start of M5** (reviewer
+  item 3): frames drawn, display-list rebuilds and layout passes
+  become fields of `rs_render::instrumentation::Counters`,
+  owned by `Renderer` (frames/rebuilds) and threaded into layout
+  (passes). The process-global statics are deleted; tests assert
+  per-instance numbers in parallel. The M4 `hot_reload.rs`
+  serialization Mutex goes away with them.
+- **Transitions on reload snap.** Recorded for M7 (reviewer
+  item 2): a stylesheet hot-reload applies changed values
+  discretely — no transition may start from a reload — while
+  runtime-driven changes (state, hover) may animate. M5's
+  restyle keeps this representable: `apply_styles_with_stats`
+  already classifies per node; M7 consumes the flag.

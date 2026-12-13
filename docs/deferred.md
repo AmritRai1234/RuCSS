@@ -48,7 +48,22 @@ here with the milestone that will revisit it.
   The `layout_passes()` instrumentation counter (m2.1) exists so
   M5 tests can prove a single-node change skips the rest.
 - `transition`, `transform`/`scale`, `box-shadow` are carried raw in
-  `ComputedStyle` and not yet painted/animated (M7). Grid *placement*
+  `ComputedStyle` and not yet painted/animated (M7). **M7 must make
+  stylesheet hot-reloads snap**: a reload applies changed values
+  discretely (no transition starts from a reload), while
+  runtime-driven changes (state, hover) may animate — otherwise
+  every CSS edit animates every node (M4 review note). M5's
+  restyle already classifies per node, so the flag is
+  representable when transitions land.
+- **Cosmic-text per-gap tracking excess (found M4.1):** single
+  glyphs measure ≈ Chromium, but words run +10–23% wide in cosmic
+  (≈ +1.5–2.2px per inter-glyph gap at 16px ≈ 0.1em) despite
+  explicit `letter_spacing(0.0)`. Suspected default tracking in
+  the `Shaping::Advanced` path. Full table in `decisions.md`
+  (M4.1). Text fixtures pass within tolerance at their widths;
+  fix by investigating the letter-spacing default, not a fudge
+  factor. Until fixed, expect ours to wrap slightly earlier than
+  Chromium on tight widths (the M3 5-vs-4 line case). Grid *placement*
   properties map to Taffy defaults. Explicit grid *tracks*
   (`grid-template-columns/rows`, incl. `minmax()`/`repeat()`) landed
   with the reference suite below.

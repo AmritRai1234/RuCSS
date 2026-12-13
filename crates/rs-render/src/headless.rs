@@ -75,6 +75,26 @@ pub fn assert_pixel_near(img: &RenderedImage, x: u32, y: u32, expected: [u8; 4],
     );
 }
 
+/// Standard probe clear color (near-black blue-grey; encodes to
+/// sRGB ≈ (39,39,56) in the Rgba8UnormSrgb target).
+pub const PROBE_CLEAR: wgpu::Color = wgpu::Color {
+    r: 0.02,
+    g: 0.02,
+    b: 0.04,
+    a: 1.0,
+};
+
+/// Which adapter a headless render should prefer. `Auto` is the
+/// historic policy (normal adapter, software fallback). `Software`
+/// forces wgpu's fallback adapter (llvmpipe/Lavapipe) so CI runs the
+/// same probe assertions with no physical GPU (M4.1 reviewer item).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdapterPreference {
+    #[default]
+    Auto,
+    Software,
+}
+
 /// Render `scene` (logical px) into a `width`×`height` **physical**
 /// texture at the given `scale`, read it back, and return tight RGBA8.
 /// `None` when no usable adapter exists on this machine (tests skip).
@@ -85,11 +105,23 @@ pub fn render_to_rgba(
     scale: f32,
     clear: wgpu::Color,
 ) -> Option<RenderedImage> {
+    render_to_rgba_pref(scene, width, height, scale, clear, AdapterPreference::Auto)
+}
+
+/// [`render_to_rgba`] with an explicit adapter preference.
+pub fn render_to_rgba_pref(
+    scene: &[DrawCmd],
+    width: u32,
+    height: u32,
+    scale: f32,
+    clear: wgpu::Color,
+    preference: AdapterPreference,
+) -> Option<RenderedImage> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..Default::default()
     });
-    let adapter = request_headless_adapter(&instance)?;
+    let adapter = request_headless_adapter(&instance, preference)?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rs-headless"),
         required_features: wgpu::Features::empty(),
@@ -234,7 +266,22 @@ pub fn render_to_rgba(
 }
 
 /// Normal adapter first, software fallback second (see module docs).
-fn request_headless_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+/// `Software` preference goes straight to the fallback adapter.
+fn request_headless_adapter(
+    instance: &wgpu::Instance,
+    preference: AdapterPreference,
+) -> Option<wgpu::Adapter> {
+    let software = |instance: &wgpu::Instance| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+        .ok()
+    };
+    if preference == AdapterPreference::Software {
+        return software(instance);
+    }
     let normal = wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
@@ -243,12 +290,7 @@ fn request_headless_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> 
     if let Ok(a) = pollster::block_on(instance.request_adapter(&normal)) {
         return Some(a);
     }
-    let fallback = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: true,
-    };
-    pollster::block_on(instance.request_adapter(&fallback)).ok()
+    software(instance)
 }
 
 /// Convenience for tests: a scene with one card rect (fill + border)
@@ -382,5 +424,140 @@ mod tests {
             }
         }
         assert!(bright > 20, "2x glyph pixels: {bright}");
+    }
+
+    // ---- M4.1 reviewer probes -------------------------------------
+
+    /// Corner pixels: outside the rounded corner the pixel is the
+    /// clear background; just inside the radius it is fill (away from
+    /// the border band). Card: x=20,y=20,w=160,h=80,radius=10.
+    #[test]
+    fn corner_pixels_background_outside_fill_inside() {
+        let Some(img) = maybe_render(&probe_scene(), 200, 120, 1.0) else {
+            eprintln!("SKIP: no wgpu adapter on this machine");
+            return;
+        };
+        // (21,21) is ~3.7px outside the corner arc (center 30,30,
+        // r=10, dist=sqrt(81+81)=12.73) — beyond the ~1 physical px
+        // AA fringe: clear background, not fill, not border red.
+        assert_pixel_near(&img, 21, 21, [39, 39, 56, 255], 32);
+        // (22,22) samples ~0.6px outside the arc (dist to corner
+        // center 10.6 vs r=10): inside the ~1px AA fringe it must be
+        // a *partial* blend of border red over clear — red channel
+        // strictly between clear (39) and full border red (~252),
+        // blue still below the fill's 107.
+        let fringe = img.pixel(22, 22);
+        assert!(
+            fringe[0] > 50 && fringe[0] < 200 && fringe[2] < 80,
+            "fringe pixel (22,22) = {fringe:?}, expected a partial border blend"
+        );
+        // (27,27) is inside the card but past the 4px border band
+        // (distance from arc center ~4.2 < r-border=6... still band-
+        // edge) — use (30,34): inside, below the top border band
+        // (y-20=14 > 4), left of text. Must be fill, near (63,63,107).
+        assert_pixel_near(&img, 30, 34, [63, 63, 107, 255], 40);
+        // (20,60) left edge midpoint: inside the 4px border band ->
+        // red-dominant (border drawn over fill at the edge).
+        let edge = img.pixel(21, 60);
+        assert!(
+            edge[0] > 180 && edge[1] < 80 && edge[2] < 80,
+            "left border-band probe (21,60) = {edge:?}, expected red"
+        );
+    }
+
+    /// Scale-2 border thickness: at 1x the border band is y=20..24
+    /// (4px); at 2x it must be y=40..48 (8 physical px) — and the
+    /// transition must be sharp (≤2px blend), not smeared.
+    #[test]
+    fn scale2_border_thickness_doubles_and_stays_sharp() {
+        let Some(img) = maybe_render(&probe_scene(), 400, 240, 2.0) else {
+            eprintln!("SKIP: no wgpu adapter on this machine");
+            return;
+        };
+        // Scan x=200 (card top-edge center at 2x) down y=38..52:
+        // clear -> red band -> fill. Count red-dominant rows.
+        let mut red_rows = 0u32;
+        for y in 38..54u32 {
+            let p = img.pixel(200, y);
+            if p[0] > 180 && p[1] < 80 {
+                red_rows += 1;
+            }
+        }
+        assert!(
+            (7..=9).contains(&red_rows),
+            "2x border band should be ~8px thick, counted {red_rows} red rows"
+        );
+    }
+
+    /// Text probe: glyph pixels bright *inside* the text box, and the
+    /// box's far corner (inside the card, past the glyphs) stays fill
+    /// — text must not smear outside its run.
+    #[test]
+    fn text_probe_glyphs_inside_box_only() {
+        let Some(img) = maybe_render(&probe_scene(), 200, 120, 1.0) else {
+            eprintln!("SKIP: no wgpu adapter on this machine");
+            return;
+        };
+        // Inside the text box (x 40..95, y 40..78): white glyph pixels.
+        let mut bright_in = 0u32;
+        for y in 42..78 {
+            for x in 42..95 {
+                let p = img.pixel(x, y);
+                if p[0] > 180 && p[1] > 180 && p[2] > 180 {
+                    bright_in += 1;
+                }
+            }
+        }
+        assert!(bright_in > 5, "glyph pixels inside text box: {bright_in}");
+        // Elsewhere on the card away from text: no white pixels.
+        let mut bright_out = 0u32;
+        for y in 82..98 {
+            for x in 28..172 {
+                let p = img.pixel(x, y);
+                if p[0] > 180 && p[1] > 180 && p[2] > 180 {
+                    bright_out += 1;
+                }
+            }
+        }
+        assert_eq!(
+            bright_out, 0,
+            "no glyph pixels below the text box, found {bright_out}"
+        );
+    }
+
+    /// Software-adapter run: same probes through the forced fallback
+    /// adapter (llvmpipe/Lavapipe in CI) so the suite does not depend
+    /// on a physical GPU.
+    #[test]
+    fn software_adapter_probes_pass() {
+        let scene = probe_scene();
+        let clear = wgpu::Color {
+            r: 0.02,
+            g: 0.02,
+            b: 0.04,
+            a: 1.0,
+        };
+        let Some(img) =
+            render_to_rgba_pref(&scene, 200, 120, 1.0, clear, AdapterPreference::Software)
+        else {
+            eprintln!("SKIP: no software adapter on this machine either");
+            return;
+        };
+        assert_pixel_near(&img, 170, 90, [63, 63, 107, 255], 40);
+        let p = img.pixel(100, 22);
+        assert!(
+            p[0] > 150 && p[1] < 110,
+            "software border probe (100,22) = {p:?}, expected red-dominant"
+        );
+        let mut bright = 0u32;
+        for y in 42..78 {
+            for x in 42..95 {
+                let g = img.pixel(x, y);
+                if g[0] > 180 && g[1] > 180 && g[2] > 180 {
+                    bright += 1;
+                }
+            }
+        }
+        assert!(bright > 5, "software glyph pixels: {bright}");
     }
 }
