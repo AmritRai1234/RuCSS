@@ -163,6 +163,17 @@ fn debounce_loop<F>(
         if !relevant {
             continue;
         }
+        // Re-check right before reading: if a newer relevant event
+        // is already queued, swallow it and extend the drain by one
+        // window instead of reading a stale snapshot and then
+        // delivering a second (correct) event moments later. Two
+        // deliveries for one save are harmless to the app but make
+        // tests that take "the next event" racy (M6.1 follow-up 1).
+        if let Ok(ev) = rx.try_recv()
+            && ev.as_ref().is_ok_and(|e| concerns(e, target))
+        {
+            continue;
+        }
         let text = read_css_with_retry(target).map_err(|e| e.to_string());
         let ev = ReloadEvent {
             path: target.to_path_buf(),
@@ -188,16 +199,24 @@ mod tests {
         (dir, file)
     }
 
-    fn wait_for(w: &CssWatcher, timeout: Duration) -> Option<ReloadEvent> {
+    /// Wait until an event whose text contains `needle` arrives.
+    /// Content-matched, not "next event": a save can legitimately
+    /// produce a stale-read delivery first (burst drained, then a
+    /// straggler event), so tests must skip events that don't carry
+    /// the write they care about (M6.1 follow-up 1 — the old
+    /// take-the-last wait_for flaked ~1-in-20 under load).
+    fn wait_for_text(w: &CssWatcher, needle: &str, timeout: Duration) -> Option<ReloadEvent> {
         let start = Instant::now();
         loop {
-            let events = w.drain();
-            if let Some(ev) = events.into_iter().last() {
-                return Some(ev);
+            for ev in w.drain() {
+                if ev.text.as_deref().is_ok_and(|t| t.contains(needle)) {
+                    return Some(ev);
+                }
             }
-            if start.elapsed() > timeout {
-                return None;
-            }
+            assert!(
+                start.elapsed() < timeout,
+                "no event containing {needle:?} within {timeout:?}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -217,7 +236,7 @@ mod tests {
         })
         .unwrap();
         std::fs::write(&file, ".a{color:#222222}").unwrap();
-        let ev = wait_for(&w, Duration::from_secs(5)).expect("reload event");
+        let ev = wait_for_text(&w, "#222222", Duration::from_secs(30)).expect("reload event");
         assert!(ev.text.unwrap().contains("#222222"));
         assert!(wake_rx.try_recv().is_ok(), "wake callback must fire");
         let _ = std::fs::remove_dir_all(&dir);
@@ -232,12 +251,13 @@ mod tests {
         let tmp = dir.join(".hot.css.tmp");
         std::fs::write(&tmp, ".a{color:#333333}").unwrap();
         std::fs::rename(&tmp, &file).unwrap();
-        let ev = wait_for(&w, Duration::from_secs(5)).expect("reload after rename");
+        let ev =
+            wait_for_text(&w, "#333333", Duration::from_secs(30)).expect("reload after rename");
         assert!(ev.text.unwrap().contains("#333333"));
         // And a second rename-save must also fire (the inode changed).
         std::fs::write(&tmp, ".a{color:#444444}").unwrap();
         std::fs::rename(&tmp, &file).unwrap();
-        let ev = wait_for(&w, Duration::from_secs(5)).expect("second rename");
+        let ev = wait_for_text(&w, "#444444", Duration::from_secs(30)).expect("second rename");
         assert!(ev.text.unwrap().contains("#444444"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -254,21 +274,7 @@ mod tests {
         // The delete itself may deliver an Err event first (file
         // gone mid-burst) — keep waiting for the recreate, which is
         // the event a single-file watcher would have missed.
-        let start = Instant::now();
-        let ev = loop {
-            let events = w.drain();
-            if let Some(ev) = events
-                .into_iter()
-                .find(|e| e.text.as_deref().is_ok_and(|t| t.contains("#555555")))
-            {
-                break ev;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "no recreate event within 5s"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let ev = wait_for_text(&w, "#555555", Duration::from_secs(30)).expect("recreate event");
         assert!(ev.text.unwrap().contains("#555555"));
         let _ = std::fs::remove_dir_all(&dir);
     }

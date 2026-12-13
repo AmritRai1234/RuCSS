@@ -494,3 +494,22 @@ pub fn bind_reactive_wake(slot: &WakeSlot) {
         }
     })));
 }
+
+/// M6.1 smaller item 4 (platform half): every CSS cursor value
+/// maps to a distinct winit icon. The input tests assert the
+/// resolved `CssCursor` headlessly; this pins the mapping the
+/// window actually receives.
+#[cfg(test)]
+mod tests {
+    use super::cursor_icon;
+    use rs_layout::CssCursor;
+    use winit::window::CursorIcon;
+
+    #[test]
+    fn css_cursor_maps_to_winit_icon() {
+        assert_eq!(cursor_icon(CssCursor::Default), CursorIcon::Default);
+        assert_eq!(cursor_icon(CssCursor::Pointer), CursorIcon::Pointer);
+        assert_eq!(cursor_icon(CssCursor::Text), CursorIcon::Text);
+        assert_eq!(cursor_icon(CssCursor::NotAllowed), CursorIcon::NotAllowed);
+    }
+}

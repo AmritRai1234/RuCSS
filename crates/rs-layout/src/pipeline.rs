@@ -31,7 +31,7 @@
 //! and the engine's `shaping_runs` are read directly.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rs_reactive::Signal;
@@ -89,6 +89,31 @@ pub struct Pipeline {
     pending_interaction: Vec<NodeId>,
     /// Arena nodes on the dirty path of the most recent layout pass.
     pub last_layout_visited: usize,
+    // ---- M6.1 incremental display list state ----
+    /// Explicit dirty sets (the frame never scans the whole tree
+    /// for dirty flags any more — the M6 scaling follow-up found
+    /// three O(N) preorder walks + a HashMap clone per frame).
+    /// Populated at every mark site via the `note_*_dirty` helpers;
+    /// text holes (effects) write into `text_dirty_sink`, merged
+    /// here at frame start.
+    dirty_layout: HashSet<NodeId>,
+    dirty_paint: HashSet<NodeId>,
+    dirty_composite: HashSet<NodeId>,
+    /// Shared sink for hole effects (same Rc-cell pattern as
+    /// `restyle_needed`): `bind_text` effects can't touch `&mut
+    /// self`, so they record layout-dirty nodes here.
+    text_dirty_sink: Rc<RefCell<HashSet<NodeId>>>,
+    /// Cached preorder (paint splice order), rebuilt only on
+    /// structural frames — never per frame.
+    order: Vec<NodeId>,
+    /// Monotonic counter bumped by `mark_structural` so the frame
+    /// hook can tell "order went stale" without a scan.
+    structural_gen: u64,
+    order_gen: u64,
+    /// Nodes left layout-dirty by a step-4 hover restyle that lands
+    /// AFTER this frame's layout (deferred to the next frame, as
+    /// before — but now the frame composes once, before restyle).
+    pending_layout: HashSet<NodeId>,
 }
 
 impl Pipeline {
@@ -117,6 +142,14 @@ impl Pipeline {
             interaction_changed: 0,
             pending_interaction: Vec::new(),
             last_layout_visited: 0,
+            dirty_layout: HashSet::new(),
+            dirty_paint: HashSet::new(),
+            dirty_composite: HashSet::new(),
+            text_dirty_sink: Rc::new(RefCell::new(HashSet::new())),
+            order: Vec::new(),
+            structural_gen: 0,
+            order_gen: u64::MAX,
+            pending_layout: HashSet::new(),
         }
     }
 
@@ -177,6 +210,24 @@ impl Pipeline {
     /// and runs a layout pass over the affected path.
     pub fn mark_structural(&mut self) {
         self.structural = true;
+        self.structural_gen += 1;
+    }
+
+    /// Record a node as layout-dirty (implies paint-dirty).
+    pub fn note_layout_dirty(&mut self, id: NodeId) {
+        self.dirty_layout.insert(id);
+        self.dirty_paint.insert(id);
+    }
+
+    /// Record a node as paint-dirty (chunk rebuild, zero layout).
+    pub fn note_paint_dirty(&mut self, id: NodeId) {
+        self.dirty_paint.insert(id);
+    }
+
+    /// Record a node as composite-dirty (uniform update only:
+    /// zero chunk rebuilds — the M7 fast-path seam).
+    pub fn note_composite_dirty(&mut self, id: NodeId) {
+        self.dirty_composite.insert(id);
     }
 
     /// Bind a text hole: mirrors the signal's string form into the
@@ -186,13 +237,15 @@ impl Pipeline {
         T: Clone + PartialEq + ToString + 'static,
     {
         let arena = self.arena.clone();
+        let sink = self.text_dirty_sink.clone();
         rs_reactive::Effect::new(move || {
             let text = signal.get().to_string();
             let mut a = arena.borrow_mut();
-            if a.set_text(node, text)
-                && let Some(n) = a.get_mut(node)
-            {
-                n.mark_layout_dirty();
+            if a.set_text(node, text) {
+                // M6.1: announce via the shared sink (effects hold
+                // no &mut Pipeline); frame() merges it into the
+                // dirty sets before gating.
+                sink.borrow_mut().insert(node);
             }
         })
     }
@@ -227,24 +280,54 @@ impl Pipeline {
     /// changed nodes are marked dirty in the tree; paint-only
     /// changes cost zero layout passes.
     pub fn reload_styles(&mut self, rules: Vec<StyleRuleOwned>) {
-        // Diff + arena dirty flags via the M4 restyler.
-        let old = self.styles.clone();
-        let new_styles = {
+        // Diff + arena dirty flags via the M4 restyler. The old
+        // map is borrowed immutably through the call (apply_styles
+        // only reads it); the restyler marks per-node category
+        // flags, which we harvest into the dirty sets right after
+        // (M6.1: flags stay the restyler's interface, sets are the
+        // frame's — harvesting is O(changed), via the flags the
+        // restyler just set on those nodes only).
+        let (new_styles, _stats) = {
             let mut a = self.arena.borrow_mut();
-            let (ns, _stats) = crate::restyle::apply_styles(&mut a, &old, &rules);
-            ns
+            crate::restyle::apply_styles(&mut a, &self.styles, &rules)
         };
         self.rules = rules;
         self.restyles += 1;
-        // Structural flips (display:none toggles) need a tree sync.
-        let display_flipped = new_styles
-            .iter()
-            .any(|(id, ns)| old.get(id).is_some_and(|os| os.display != ns.display));
+        let mut display_flipped = false;
+        {
+            for (id, ns) in &new_styles {
+                if let Some(old) = self.styles.get(id) {
+                    if old == ns {
+                        continue;
+                    }
+                    if old.display != ns.display {
+                        display_flipped = true;
+                    }
+                    match crate::restyle::categorize(old, ns) {
+                        Some(crate::restyle::Category::Layout) => {
+                            self.dirty_layout.insert(*id);
+                            self.dirty_paint.insert(*id);
+                        }
+                        Some(crate::restyle::Category::Paint) => {
+                            self.dirty_paint.insert(*id);
+                        }
+                        Some(crate::restyle::Category::Composite) => {
+                            self.dirty_composite.insert(*id);
+                            self.dirty_paint.insert(*id);
+                        }
+                        None => {}
+                    }
+                } else {
+                    self.dirty_layout.insert(*id);
+                    self.dirty_paint.insert(*id);
+                }
+            }
+        }
         if display_flipped {
-            self.structural = true;
+            self.mark_structural();
         }
         for (id, ns) in &new_styles {
-            if old.get(id).is_none_or(|os| os != ns) {
+            if self.styles.get(id) != Some(ns) {
                 self.tree.set_style(*id, ns);
             }
         }
@@ -296,17 +379,24 @@ impl Pipeline {
         cand.dedup();
         let mut changed_count = 0usize;
         let mut needs_layout = false;
-        // Arena preorder so parents refresh before children inherit.
+        // Parents before children (inheritance): depth sort
+        // (M6.1 — this used to build a whole-tree preorder position
+        // HashMap per interaction restyle, an O(N) tax on every
+        // hover at 100k nodes). Depth = parent-chain length; ties
+        // keep NodeId order (stable, irrelevant for inheritance).
         let order = {
             let a = self.arena.borrow();
-            let pos: HashMap<NodeId, usize> = a
-                .preorder()
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (*id, i))
-                .collect();
             let mut v = cand;
-            v.sort_by_key(|id| pos.get(id).copied().unwrap_or(usize::MAX));
+            let depth = |id: NodeId| {
+                let mut d = 0usize;
+                let mut cur = a.get(id).and_then(|n| n.parent);
+                while let Some(par) = cur {
+                    d += 1;
+                    cur = a.get(par).and_then(|n| n.parent);
+                }
+                d
+            };
+            v.sort_by_key(|&id| (depth(id), id));
             v
         };
         for id in order {
@@ -329,25 +419,24 @@ impl Pipeline {
             match (old_style.as_ref(), &new_style) {
                 (Some(old), _) => {
                     let cat = crate::restyle::categorize(old, &new_style);
-                    let mut a = self.arena.borrow_mut();
-                    if let Some(n) = a.get_mut(id) {
-                        match cat {
-                            Some(crate::restyle::Category::Layout) => {
-                                n.mark_layout_dirty();
-                                needs_layout = true;
-                            }
-                            Some(crate::restyle::Category::Paint) => n.mark_paint_dirty(),
-                            Some(crate::restyle::Category::Composite) => n.mark_composite_dirty(),
-                            None => {}
+                    match cat {
+                        Some(crate::restyle::Category::Layout) => {
+                            self.note_layout_dirty(id);
+                            needs_layout = true;
                         }
+                        Some(crate::restyle::Category::Paint) => self.note_paint_dirty(id),
+                        Some(crate::restyle::Category::Composite) => {
+                            self.note_composite_dirty(id);
+                            // Uniform refresh rides the paint pass
+                            // (chunk key unchanged => zero rebuilds).
+                            self.dirty_paint.insert(id);
+                        }
+                        None => {}
                     }
                 }
                 (None, _) => {
                     needs_layout = true;
-                    let mut a = self.arena.borrow_mut();
-                    if let Some(n) = a.get_mut(id) {
-                        n.mark_layout_dirty();
-                    }
+                    self.note_layout_dirty(id);
                 }
             }
             self.tree.set_style(id, &new_style);
@@ -382,7 +471,9 @@ impl Pipeline {
             let shaped = engine.shape(g, st, rs_render::text::TextAlign::Start, f32::INFINITY);
             shaped.width
         };
-        let styles = self.styles.clone();
+        // M6.1: field-disjoint borrows — `&self.styles` while
+        // `&mut self.input` and the arena cell are borrowed (no
+        // whole-map clone per event any more).
         let mut a = self.arena.borrow_mut();
         let ctx = HitContext {
             rects: &self.last_rects,
@@ -390,7 +481,7 @@ impl Pipeline {
         };
         let changed =
             self.input
-                .dispatch_with_engine(&mut a, &styles, &ctx, ev, &mut engine, &measure);
+                .dispatch_with_engine(&mut a, &self.styles, &ctx, ev, &mut engine, &measure);
         drop(a);
         self.engine = engine;
         self.pending_interaction.extend(changed.iter().copied());
@@ -438,15 +529,24 @@ impl Pipeline {
     /// compose, no counters moved.
     pub fn frame(&mut self, available: (f32, f32)) -> (FrameOutcome, Vec<DrawCmd>) {
         rs_reactive::flush();
+        // Merge hole-effect announcements (M6.1 dirty sets).
+        {
+            let sink = std::mem::take(&mut *self.text_dirty_sink.borrow_mut());
+            for id in sink {
+                self.dirty_layout.insert(id);
+                self.dirty_paint.insert(id);
+            }
+        }
         let mut interaction = self.take_pending_interaction();
         // Step 0: coalesced hover (once per frame, latest position).
+        // Field-disjoint borrows (M6.1): no `styles` clone.
         {
             let mut a = self.arena.borrow_mut();
             let ctx = HitContext {
                 rects: &self.last_rects,
                 scroll_offsets: &self.scroll_offsets,
             };
-            let ch = self.input.update_hover(&mut a, &self.styles.clone(), &ctx);
+            let ch = self.input.update_hover(&mut a, &self.styles, &ctx);
             interaction.extend(ch);
         }
         let mut restyled = false;
@@ -457,105 +557,116 @@ impl Pipeline {
                 restyled = true;
             }
         }
-        let want_restyle = self.restyle_needed.replace(false);
-        if want_restyle {
-            // Exactly ONE restyle per frame that consumes a class
-            // hole (M5 follow-up 3 acceptance). Categorize per
-            // changed node: layout runs IFF some changed property
-            // is layout-affecting (display flips also structural).
+        if self.restyle_needed.replace(false) {
+            // Class hole (M5 follow-up 3): exactly ONE restyle; the
+            // frame diff categorizes (paint-only classes cost zero
+            // layout). M6.1: diff against &self.styles before
+            // replacing — no whole-map clone.
             self.restyles += 1;
-            let old = self.styles.clone();
             let new_styles = {
                 let a = self.arena.borrow();
                 compute_styles(&a, &self.rules)
             };
-            let display_flipped = new_styles
-                .iter()
-                .any(|(id, ns)| old.get(id).is_some_and(|os| os.display != ns.display));
-            if display_flipped {
-                self.structural = true;
-            }
-            let mut any_layout = display_flipped;
-            let mut changed_ids: Vec<NodeId> = Vec::new();
+            let mut display_flipped = false;
+            let mut any_layout = false;
             for (id, ns) in &new_styles {
-                let Some(os) = old.get(id) else { continue };
-                if os != ns {
-                    match crate::restyle::categorize(os, ns) {
-                        Some(crate::restyle::Category::Layout) => any_layout = true,
-                        Some(crate::restyle::Category::Paint)
-                        | Some(crate::restyle::Category::Composite)
-                        | None => changed_ids.push(*id),
+                match self.styles.get(id) {
+                    Some(os) if os == ns => continue,
+                    Some(os) => {
+                        if os.display != ns.display {
+                            display_flipped = true;
+                        }
+                        match crate::restyle::categorize(os, ns) {
+                            Some(crate::restyle::Category::Layout) => any_layout = true,
+                            Some(crate::restyle::Category::Paint) => {
+                                self.dirty_paint.insert(*id);
+                            }
+                            Some(crate::restyle::Category::Composite) => {
+                                self.dirty_composite.insert(*id);
+                                self.dirty_paint.insert(*id);
+                            }
+                            None => {}
+                        }
                     }
-                    self.tree.set_style(*id, ns);
+                    None => any_layout = true,
                 }
+                self.tree.set_style(*id, ns);
             }
-            // Mark non-layout changes dirty so the paint-only path
-            // below actually repaints (layout-category nodes get
-            // their layout dirty from the tree.set_style above via
-            // the propagation scan once restyled=>needs_layout).
-            {
-                let mut a = self.arena.borrow_mut();
-                for id in &changed_ids {
-                    if let Some(n) = a.get_mut(*id) {
-                        n.mark_paint_dirty();
-                    }
-                }
+            if display_flipped {
+                self.mark_structural();
             }
             if any_layout {
                 restyled = true;
             }
             self.styles = new_styles;
         }
-        // Signal→field sync (external writes into bound inputs).
+        // Signal->field sync (external writes into bound inputs).
         let field_changed = {
             let mut a = self.arena.borrow_mut();
             self.input.sync_from_signals(&mut a)
         };
         if field_changed {
-            // Precisely the synced fields' text nodes (NOT the
-            // whole tree — the M5 acceptance discipline applies to
-            // field sync too).
-            let mut a = self.arena.borrow_mut();
+            // Precisely the synced fields' text nodes (M5 rule).
             for id in self.input.dirty_fields.clone() {
-                if let Some(st) = self.input.field(id)
-                    && let Some(n) = a.get_mut(st.text_node)
-                {
-                    n.mark_layout_dirty();
+                if let Some(st) = self.input.field(id) {
+                    self.note_layout_dirty(st.text_node);
                 }
             }
         }
-        // One preorder pass: collect layout-dirty nodes for the
-        // tree and note any dirty node (M6 scaling follow-up: the
-        // frame used to walk the tree three times here).
-        let mut layout_dirty_nodes: Vec<NodeId> = Vec::new();
-        let mut any_dirty = false;
-        {
+        // Deferred step-4 layout work from the previous frame.
+        if !self.pending_layout.is_empty() {
+            let pending: Vec<NodeId> = self.pending_layout.drain().collect();
+            for id in pending {
+                self.note_layout_dirty(id);
+            }
+        }
+        // Compat: nodes dirtied via raw arena flags (direct arena
+        // access by app code) are harvested on structural frames
+        // only — the sets are authoritative otherwise.
+        if self.structural {
             let a = self.arena.borrow();
             for id in a.preorder() {
                 if let Some(n) = a.get(id) {
                     if n.dirty.layout {
-                        layout_dirty_nodes.push(id);
+                        self.dirty_layout.insert(id);
                     }
-                    if n.dirty.any() {
-                        any_dirty = true;
+                    if n.dirty.paint {
+                        self.dirty_paint.insert(id);
+                    }
+                    if n.dirty.composite {
+                        self.dirty_composite.insert(id);
                     }
                 }
             }
         }
-        for id in &layout_dirty_nodes {
-            self.tree.mark_dirty(*id);
-        }
-        let needs_layout = self.structural || !layout_dirty_nodes.is_empty() || restyled;
-        let paint_dirty = any_dirty || !self.input.dirty_fields.is_empty();
+        let needs_layout = self.structural || !self.dirty_layout.is_empty() || restyled;
+        let paint_dirty = !self.dirty_paint.is_empty()
+            || !self.dirty_composite.is_empty()
+            || !self.input.dirty_fields.is_empty();
         if !needs_layout && !paint_dirty && !field_changed {
             return (FrameOutcome::Clean, Vec::new());
         }
-        let mut laid = false;
-        let mut cmds = if needs_layout {
-            laid = true;
+        // Order cache (paint splice order): structural frames only.
+        if self.structural || self.order_gen != self.structural_gen || self.order.is_empty() {
+            self.order = self.arena.borrow().preorder();
+            self.order_gen = self.structural_gen;
+            // M6.1: the paint rebuild pass iterates the dirty set
+            // only, so a structural frame must seed it with every
+            // ordered id (inserts/reparents anywhere in the tree).
+            // Structural frames are already O(N) (rebuild + order),
+            // so this changes no complexity class.
+            for &id in &self.order {
+                self.dirty_paint.insert(id);
+            }
+        }
+        let laid = needs_layout;
+        if laid {
             if self.structural {
                 self.tree.sync_structure(&self.arena.borrow(), &self.styles);
                 self.structural = false;
+            }
+            for id in &self.dirty_layout {
+                self.tree.mark_dirty(*id);
             }
             let laid_out = self.tree.compute(
                 &self.arena.borrow(),
@@ -565,56 +676,68 @@ impl Pipeline {
             );
             self.last_layout_visited = laid_out.nodes_visited;
             self.counters.inc_layout_pass();
-            self.last_rects = laid_out.rects.clone();
-            self.paint.paint(
-                &self.arena.borrow(),
-                &self.styles,
-                &laid_out.rects,
-                &mut self.engine,
-            )
-        } else {
-            self.paint.paint(
-                &self.arena.borrow(),
-                &self.styles,
-                &self.last_rects,
-                &mut self.engine,
-            )
-        };
-        // Caret/selection overlay for dirty fields.
-        self.append_caret_overlays(&mut cmds);
-        self.input.dirty_fields.clear();
-        self.clear_dirty();
-        // Step 4: layout may have slid an element under a stationary
-        // pointer — re-evaluate hover once. If it changed, restyle
-        // and repaint in THIS frame (no extra frame, no extra
-        // layout pass unless the restyle itself is layout-affecting,
-        // in which case deferred pipelines handle it next frame;
-        // the common color-only hover costs paint only).
+            self.last_rects = laid_out.rects;
+            // Chunks of moved/resized boxes are keyed by size, and
+            // the splice pass applies current positions — so a
+            // layout pass does NOT dirty paint for moved nodes
+            // (parent_move_rebuilds_zero_fragments). Paint-dirty
+            // nodes from restyles/holes are already in the set.
+        }
+        // Step 4 (M6.1): re-evaluate hover AFTER layout but BEFORE
+        // the frame's single compose. The old code composed, then
+        // threw the compose away and repainted when step-4 hover
+        // changed (double compose counted in counters). Now the
+        // hover restyle folds into `dirty_paint`/`dirty_composite`
+        // and the ONE compose below picks it up. A layout-affecting
+        // hover restyle still defers to the next frame (its nodes
+        // wait in `pending_layout`) — same semantics, one compose.
         if laid {
-            let mut a = self.arena.borrow_mut();
-            let ctx = HitContext {
-                rects: &self.last_rects,
-                scroll_offsets: &self.scroll_offsets,
+            let ch = {
+                let mut a = self.arena.borrow_mut();
+                let ctx = HitContext {
+                    rects: &self.last_rects,
+                    scroll_offsets: &self.scroll_offsets,
+                };
+                self.input.update_hover(&mut a, &self.styles, &ctx)
             };
-            let ch = self.input.update_hover(&mut a, &self.styles.clone(), &ctx);
-            drop(a);
             if !ch.is_empty() {
                 let (n, needs_layout2) = self.restyle_changed(&ch);
                 self.interaction_changed += n as u64;
-                if !needs_layout2 {
-                    cmds = self.paint.paint(
-                        &self.arena.borrow(),
-                        &self.styles,
-                        &self.last_rects,
-                        &mut self.engine,
-                    );
-                    self.append_caret_overlays(&mut cmds);
-                    self.clear_dirty();
+                if needs_layout2 {
+                    // restyle_changed put these in dirty_layout;
+                    // move them to pending so this frame's gate
+                    // (already passed) isn't re-triggered and the
+                    // layout runs next frame instead.
+                    let deferred: Vec<NodeId> = self
+                        .dirty_layout
+                        .intersection(&self.dirty_paint)
+                        .copied()
+                        .collect();
+                    for id in deferred {
+                        self.dirty_layout.remove(&id);
+                        self.pending_layout.insert(id);
+                    }
                 }
-                // needs_layout2: left dirty for the next frame()
-                // (rare: hover rule changes padding).
             }
         }
+        // Snapshot the paint dirty union for this compose, then
+        // clear the sets (flags below are cleared per set member —
+        // no whole-tree walk any more).
+        let mut paint_dirty_set = std::mem::take(&mut self.dirty_paint);
+        paint_dirty_set.extend(self.dirty_composite.drain());
+        let mut cmds = self.paint.paint(
+            &self.arena.borrow(),
+            &self.styles,
+            &self.last_rects,
+            &self.order,
+            &paint_dirty_set,
+            &mut self.engine,
+        );
+        self.append_caret_overlays(&mut cmds);
+        self.input.dirty_fields.clear();
+        self.dirty_layout.clear();
+        self.dirty_composite.clear();
+        self.clear_flagged(&paint_dirty_set);
         self.counters.inc_frames();
         self.counters.inc_rebuilds();
         (FrameOutcome::Drew, cmds)
@@ -709,9 +832,15 @@ impl Pipeline {
         }
     }
 
-    fn clear_dirty(&mut self) {
+    /// Clear arena dirty FLAGS for exactly the ids in `ids`
+    /// (M6.1: the sets are authoritative; flags are cleared so the
+    /// structural-frame compat harvest doesn't resurrect them).
+    fn clear_flagged(&mut self, ids: &HashSet<NodeId>) {
+        if ids.is_empty() {
+            return;
+        }
         let mut a = self.arena.borrow_mut();
-        for id in a.preorder() {
+        for &id in ids {
             if let Some(n) = a.get_mut(id) {
                 n.clear_dirty();
             }

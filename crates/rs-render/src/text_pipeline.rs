@@ -502,7 +502,7 @@ pub fn compile_text(
         let mut keys = Vec::new();
         for cmd in cmds {
             if let DrawCmd::TextRun { glyphs, .. } = cmd {
-                for g in glyphs {
+                for g in glyphs.iter() {
                     let k = AtlasKey::of(g, scale);
                     if !keys.contains(&k) {
                         keys.push(k);
@@ -533,7 +533,7 @@ pub fn compile_text(
             else {
                 continue;
             };
-            for g in glyphs {
+            for g in glyphs.iter() {
                 let key = AtlasKey::of(g, scale);
                 let entry = match atlas.entry(key) {
                     Some(e) => e,

@@ -23,7 +23,8 @@
 
 use std::collections::HashMap;
 
-use rs_style::computed::{ComputedStyle, Display as CssDisplay};
+use rs_style::computed::{AlignItems, ComputedStyle, Display as CssDisplay, FlexDirection};
+use rs_style::values::Length;
 use taffy::TaffyTree;
 use taffy::geometry::Size;
 use taffy::prelude::*;
@@ -79,6 +80,42 @@ pub struct LayoutTree {
     /// the memo makes "unchanged text node is not reshaped" a
     /// structural property instead of an LRU accident (M3/M5).
     measure_memo: HashMap<NodeId, MeasureMemo>,
+    /// Persistent absolute rects (M6.1): refreshed incrementally
+    /// along dirty paths instead of re-accumulated tree-wide per
+    /// pass (`rects_valid` gates the fast path: any structural
+    /// patch or size change falls back to the full accumulate).
+    rects: HashMap<NodeId, Rect>,
+    rects_valid: bool,
+    rects_available: (f32, f32),
+    /// Dirty ids snapshotted at compute start (M6.1): the
+    /// incremental refresh needs the pre-pass set after Taffy has
+    /// cleared its own dirty state.
+    dirty_snapshot: std::collections::HashSet<NodeId>,
+    /// M6.1 measure-stable fast path: set by `set_style` whenever a
+    /// node's Taffy style actually changed, cleared by `compute`
+    /// after a full pass. When it is clear AND every dirty node is
+    /// a text leaf whose stored measure-memo entry has no entry
+    /// (not yet measured — a fresh text measures at full cost) or
+    /// whose memo TEXT differs from the node's live text while the
+    /// memo's style/align/width bits still match the node's current
+    /// style, then the dirty nodes' only Taffy-visible effect is
+    /// their measured size. `LayoutTree::compute_stable_swap`
+    /// exploits that (see its docs): it measures the dirty leaves
+    /// directly and skips Taffy's container redistribution, which
+    /// is O(siblings) per dirty container even when every sibling
+    /// is clean (M6.1 bench: ~50 ms at 100k text siblings). Any
+    /// doubt (element dirty, style dirty, memo style mismatch,
+    /// missing memo) forces the full Taffy pass — the fast path is
+    /// an optimization over `compute`, never a second semantics.
+    style_dirty: bool,
+    /// Kill switch for the measure-stable swap fast path (M6.1
+    /// follow-up 2): when false, `compute` always takes the full
+    /// Taffy pass. The differential fuzz runs both modes against
+    /// the rebuild reference, so a swap bug shows up as a
+    /// mode divergence without disabling the optimization in
+    /// production. Also the escape hatch if the swap misbehaves
+    /// on some tree shape in the wild.
+    swap_enabled: bool,
 }
 
 /// Memoized measure input/output for one text node.
@@ -106,6 +143,12 @@ impl LayoutTree {
             last_visited: 0,
             dirty_nodes: std::collections::HashSet::new(),
             measure_memo: HashMap::new(),
+            rects: HashMap::new(),
+            rects_valid: false,
+            rects_available: (0.0, 0.0),
+            dirty_snapshot: std::collections::HashSet::new(),
+            style_dirty: false,
+            swap_enabled: true,
         };
         lt.tree.disable_rounding();
         if let Some(root) = arena.root() {
@@ -237,6 +280,22 @@ impl LayoutTree {
             self.build_from(arena, styles, root);
             return;
         }
+        // Structural reconciliation invalidates the measure-stable
+        // fast path for this pass: rects no longer describe the
+        // tree shape the swap assumes. (The full Taffy pass below
+        // re-fills them.) It must ALSO invalidate the incremental
+        // rects refresh: `refresh_rects` prunes a subtree whose
+        // stored root rect matches its fresh rect, which is only
+        // sound when membership is unchanged — after a reparent
+        // the root rect can coincide while descendants still hold
+        // pre-move offsets (M6.1 follow-up 2 fuzz, seed
+        // 0x6283e14666e2ac18 step 38: child kept y=100.8 after its
+        // subtree moved to y=19.2). Clearing here forces the
+        // full accumulate on this pass; later passes refresh
+        // incrementally again.
+        self.style_dirty = true;
+        self.rects_valid = false;
+        self.rects.clear();
         // Prune memo entries for arena-dead ids (slot reuse must
         // not resurrect a stale size under a recycled NodeId).
         self.measure_memo.retain(|id, _| arena.get(*id).is_some());
@@ -397,12 +456,25 @@ impl LayoutTree {
             }
         }
         let _ = self.tree.remove(t);
-        // Prune every arena id mapped into the removed subtree.
-        let dead: std::collections::HashSet<taffy::NodeId> = subtree.into_iter().collect();
+        // Prune arena ids mapped into the removed subtree (and
+        // their persisted rects, M6.1) BEFORE dropping the mapping.
+        let dead: std::collections::HashSet<taffy::NodeId> = subtree.iter().copied().collect();
+        let dead_arena: Vec<NodeId> = self
+            .map
+            .iter()
+            .filter(|(_, tv)| dead.contains(tv))
+            .map(|(a, _)| *a)
+            .collect();
         self.map.retain(|_, tv| !dead.contains(tv));
+        for a in dead_arena {
+            self.rects.remove(&a);
+        }
     }
 
     fn teardown(&mut self) {
+        self.style_dirty = true;
+        self.rects.clear();
+        self.rects_valid = false;
         self.dirty_nodes.clear();
         self.measure_memo.clear();
         self.tree = TaffyTree::new();
@@ -421,6 +493,10 @@ impl LayoutTree {
         if style.display == CssDisplay::None {
             return;
         }
+        // M6.1: record that a Taffy style changed — the
+        // measure-stable fast path (`compute_stable_swap`) is only
+        // sound when no style changed since the last full pass.
+        self.style_dirty = true;
         if let Some(&t) = self.map.get(&id) {
             let _ = self.tree.set_style(t, to_taffy_style(style));
             let _ = self.tree.mark_dirty(t);
@@ -475,6 +551,17 @@ impl LayoutTree {
     /// `available` is the definite root size, same as
     /// `compute_layout`. Visits reported in
     /// [`TreeLayout::nodes_visited`].
+    /// Enable/disable the measure-stable swap fast path
+    /// (default: enabled). See the `swap_enabled` field docs.
+    pub fn set_swap_enabled(&mut self, on: bool) {
+        self.swap_enabled = on;
+    }
+
+    /// Whether the swap fast path is active.
+    pub fn swap_enabled(&self) -> bool {
+        self.swap_enabled
+    }
+
     pub fn compute(
         &mut self,
         arena: &NodeArena,
@@ -498,7 +585,24 @@ impl LayoutTree {
         // dirty-marked arena ids explicitly (see `dirty_nodes`), so
         // this is exact, not an approximation of Taffy's internals.
         self.last_visited = self.dirty_path_len();
-        self.dirty_nodes.clear();
+        // M6.1 measure-stable fast path: a text-only dirty set
+        // with no style/structural change since the last full
+        // pass is usually a one-node size change. The swap
+        // validates before committing and returns None to fall
+        // through to the full Taffy pass. NOTE: `style_dirty` is
+        // cleared ONLY by the full pass below (and teardown sets
+        // it) — a swap pass leaves it clear, which is correct:
+        // the swap is exactly the "no style changed" case, and
+        // next pass must re-evaluate the probe against the rects
+        // the swap just committed.
+        if self.swap_enabled
+            && self.measure_stable_dirty(arena, styles, available)
+            && let Some(swapped) = self.compute_stable_swap(arena, styles, engine, available)
+        {
+            return swapped;
+        }
+        self.style_dirty = false;
+        self.dirty_snapshot = std::mem::take(&mut self.dirty_nodes);
         let known = Size {
             width: AvailableSpace::Definite(available.0),
             height: AvailableSpace::Definite(available.1),
@@ -520,7 +624,15 @@ impl LayoutTree {
                 let NodeKind::Text(text) = &node.kind else {
                     return taffy::compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO);
                 };
-                let cs = styles.get(&arena_id).cloned().unwrap_or_default();
+                let cs_ref = styles.get(&arena_id);
+                let cs_owned;
+                let cs = match cs_ref {
+                    Some(s) => s,
+                    None => {
+                        cs_owned = ComputedStyle::default();
+                        &cs_owned
+                    }
+                };
                 let width = input
                     .known_dimensions
                     .width
@@ -529,7 +641,7 @@ impl LayoutTree {
                         AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
                     });
                 let available_width = width.map_or(f32::INFINITY, |w| w.max(0.0));
-                let tstyle = text_style_of(&cs);
+                let tstyle = text_style_of(cs);
                 let tal = align_of(cs.text_align);
                 let width_bits = if available_width.is_finite() {
                     available_width.to_bits()
@@ -579,13 +691,46 @@ impl LayoutTree {
             });
         self.measure_memo = memo;
 
-        // Accumulate absolute rects (visited was snapshotted before
-        // the compute cleared dirty state).
+        // Absolute rects (M6.1): refresh the persistent map
+        // incrementally when the previous pass left valid rects at
+        // this `available` size — walk only the dirty path,
+        // checking each off-path child against its stored rect (an
+        // unchanged child prunes its subtree; moved siblings are
+        // caught by the comparison). `visited` was snapshotted
+        // before the compute cleared dirty state. Otherwise fall
+        // back to the full accumulate below.
+        let can_incremental = self.rects_valid
+            && self.rects_available == available
+            && self.root_id.is_some_and(|r| self.rects.contains_key(&r));
+        if can_incremental {
+            let dirty = std::mem::take(&mut self.dirty_snapshot);
+            refresh_rects(
+                &self.tree,
+                &self.map,
+                arena,
+                self.root_id,
+                &mut self.rects,
+                &dirty,
+            );
+            self.rects_valid = true;
+            self.rects_available = available;
+            let root_size = self
+                .root_id
+                .and_then(|r| self.rects.get(&r))
+                .map_or((0.0, 0.0), |r| (r.width, r.height));
+            return TreeLayout {
+                rects: self.rects.clone(),
+                root_size,
+                nodes_visited: self.last_visited,
+            };
+        }
+        self.dirty_snapshot.clear();
         let mut rev: HashMap<taffy::NodeId, NodeId> = HashMap::with_capacity(self.map.len());
         for (a, t) in &self.map {
             rev.insert(*t, *a);
         }
-        let mut rects: HashMap<NodeId, Rect> = HashMap::with_capacity(self.map.len());
+        self.rects.clear();
+        let rects = &mut self.rects;
         fn accumulate(
             tree: &TaffyTree<NodeId>,
             rev: &HashMap<taffy::NodeId, NodeId>,
@@ -608,19 +753,509 @@ impl LayoutTree {
                 accumulate(tree, rev, c, abs.x, abs.y, rects);
             }
         }
-        accumulate(&self.tree, &rev, root_t, 0.0, 0.0, &mut rects);
+        accumulate(&self.tree, &rev, root_t, 0.0, 0.0, rects);
         // Mirror the rebuild: root with no box (display:none root,
         // torn-down tree) reports (0, 0), not `available`.
         let root_size = self
             .root_id
             .and_then(|r| rects.get(&r))
             .map_or((0.0, 0.0), |r| (r.width, r.height));
+        self.rects_valid = true;
+        self.rects_available = available;
         TreeLayout {
-            rects,
+            rects: self.rects.clone(),
             root_size,
             nodes_visited: self.last_visited,
         }
     }
+}
+
+impl LayoutTree {
+    /// Measure-stable fast path probe (M6.1): true when the
+    /// pending dirty set MIGHT be serviceable without a Taffy pass
+    /// — every dirty id is a text leaf whose size no container
+    /// distribution logic owns (auto size, no basis/min/max, no
+    /// flex grow/shrink, no percentage padding, no auto margins),
+    /// no Taffy style changed since the last full pass
+    /// (`style_dirty` clear), persistent rects valid at
+    /// `available`, and the ancestor chain is swap-safe. The
+    /// first full pass after a structural edit or style change
+    /// is what fills `rects_valid` (see `compute`), so this is a
+    /// post-warmup fast path only.
+    ///
+    /// The probe is only half the soundness argument: the swap
+    /// itself measures first and validates (`dw == 0` for
+    /// stretched leaves, single-axis delta for content leaves,
+    /// one ancestor chain), falling back to the Taffy path when
+    /// a check fails. This probe removes the cases unsound
+    /// regardless of measurement.
+    pub fn measure_stable_dirty(
+        &self,
+        arena: &NodeArena,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        available: (f32, f32),
+    ) -> bool {
+        if self.style_dirty || !self.rects_valid || self.rects_available != available {
+            return false;
+        }
+        if self.dirty_nodes.is_empty() {
+            return false;
+        }
+        self.dirty_nodes.iter().all(|&id| {
+            let Some(node) = arena.get(id) else {
+                return false;
+            };
+            if !matches!(node.kind, NodeKind::Text(_)) {
+                return false;
+            }
+            let Some(cs) = styles.get(&id) else {
+                return false;
+            };
+            if !matches!(cs.width, Length::Auto)
+                || !matches!(cs.height, Length::Auto)
+                || !matches!(cs.flex_basis, Length::Auto)
+                || !matches!(cs.min_width, Length::Auto)
+                || !matches!(cs.min_height, Length::Auto)
+                || !matches!(cs.max_width, Length::Auto)
+                || !matches!(cs.max_height, Length::Auto)
+                || cs.flex_grow != 0.0
+                || cs.flex_shrink != 1.0
+                || cs.padding.iter().any(|p| matches!(p, Length::Percent(_)))
+                || cs.margin.iter().any(|m| matches!(m, Length::Auto))
+            {
+                return false;
+            }
+            match self.measure_memo.get(&id) {
+                None => true,
+                Some(m) => m.style == text_style_of(cs) && m.align == align_of(cs.text_align),
+            }
+        })
+    }
+
+    /// Width mode of a dirty leaf under its parent this pass.
+    /// `Stretched`: the container decides the leaf's width (flex
+    /// cross-axis stretch in a column container, or block fill),
+    /// so only the height is the leaf's own. `Content`: the leaf
+    /// sizes to its measured content.
+    fn measure_mode(
+        &self,
+        arena: &NodeArena,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        leaf: NodeId,
+    ) -> WidthMode {
+        let Some(node) = arena.get(leaf) else {
+            return WidthMode::Content;
+        };
+        let Some(parent) = node.parent else {
+            return WidthMode::Content;
+        };
+        let Some(ps) = styles.get(&parent) else {
+            return WidthMode::Content;
+        };
+        match ps.display {
+            CssDisplay::Block => WidthMode::Stretched,
+            CssDisplay::Flex => match ps.flex_direction {
+                FlexDirection::Column | FlexDirection::ColumnReverse => match ps.align_items {
+                    AlignItems::Stretch | AlignItems::Normal => WidthMode::Stretched,
+                    _ => WidthMode::Content,
+                },
+                _ => WidthMode::Content,
+            },
+            _ => WidthMode::Content,
+        }
+    }
+
+    /// Service a measure-stable dirty set without Taffy (M6.1).
+    /// Phase 1 measures each dirty leaf at its memo width and
+    /// validates the swap assumptions. If any leaf fails, the
+    /// whole swap returns `None` — rects and memos untouched —
+    /// and the caller runs the normal full path. Phase 2 commits
+    /// the plans: leaf border-box = shaped size + padding/border
+    /// extras (style-derived and unchanged; Taffy's leaf layout
+    /// adds exactly those — percentages were excluded by the
+    /// probe, so `padding_px` is exact), or the memo size for a
+    /// stretched leaf whose width the container owns. Ancestors
+    /// grow by the delta along the flow axis and following
+    /// siblings (with subtrees) shift by it; height deltas
+    /// propagate up the chain, width deltas stay local (a wider
+    /// leaf in a stretched-column does not widen siblings, and
+    /// in validated cases ancestors are containers whose width
+    /// is already definite or stretch-owned).
+    ///
+    /// `nodes_visited` is the dirty-path length, matching the
+    /// slow path's semantics (M5 counters).
+    pub fn compute_stable_swap(
+        &mut self,
+        arena: &NodeArena,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        engine: &mut TextEngine,
+        available: (f32, f32),
+    ) -> Option<TreeLayout> {
+        debug_assert!(self.measure_stable_dirty(arena, styles, available));
+        let dirty: Vec<NodeId> = self.dirty_nodes.iter().copied().collect();
+        struct Planned {
+            leaf: NodeId,
+            text: String,
+            tstyle: TextStyle,
+            tal: TextAlign,
+            avail_w_bits: u32,
+            new_bb: (f32, f32),
+            content_size: (f32, f32),
+            chain: Vec<NodeId>,
+        }
+        let mut plans: Vec<Planned> = Vec::with_capacity(dirty.len());
+        let mut prev_chain: Option<Vec<NodeId>> = None;
+        // Phase 1: measure + validate. No mutation in this loop.
+        for &leaf in &dirty {
+            let node = arena.get(leaf)?;
+            let NodeKind::Text(text) = &node.kind else {
+                return None;
+            };
+            let cs = styles.get(&leaf)?;
+            let old_rect = self.rects.get(&leaf).copied()?;
+            let avail_w = self
+                .measure_memo
+                .get(&leaf)
+                .map_or(old_rect.width, |m| f32::from_bits(m.available_width_bits));
+            let tstyle = text_style_of(cs);
+            let tal = align_of(cs.text_align);
+            let shaped = engine.shape(text, tstyle, tal, avail_w.max(0.0));
+            let new_size = (shaped.width, shaped.height);
+            let extra_w = padding_px(cs.padding[1])
+                + padding_px(cs.padding[3])
+                + cs.border_width[1].max(0.0)
+                + cs.border_width[3].max(0.0);
+            let extra_h = padding_px(cs.padding[0])
+                + padding_px(cs.padding[2])
+                + cs.border_width[0].max(0.0)
+                + cs.border_width[2].max(0.0);
+            let new_bb = match self.measure_mode(arena, styles, leaf) {
+                WidthMode::Stretched => {
+                    // Container owns the width: the leaf was
+                    // measured at the container's content width
+                    // last pass and stretched to it. The memo
+                    // width must still equal the stored content
+                    // width (short text shapes narrower than the
+                    // container — shaped.width is NOT the rect
+                    // width here). If it matches, Taffy would
+                    // stretch to the same width: dw == 0.
+                    if (avail_w + extra_w - old_rect.width).abs() > 0.01 {
+                        return None;
+                    }
+                    (old_rect.width, new_size.1 + extra_h)
+                }
+                WidthMode::Content => {
+                    let nb = (new_size.0 + extra_w, new_size.1 + extra_h);
+                    if nb.0 != old_rect.width && nb.1 != old_rect.height {
+                        return None; // two-axis change: slow path
+                    }
+                    nb
+                }
+            };
+            // Ancestor chain (immediate parent first). Only ONE chain is
+            // swap-supported: a second chain means siblings were
+            // dirtied together and their deltas compose through
+            // shared ancestors — keep it simple, slow path.
+            let mut chain: Vec<NodeId> = Vec::new();
+            let mut cur = node.parent;
+            while let Some(par) = cur {
+                chain.push(par);
+                cur = arena.get(par).and_then(|n| n.parent);
+            }
+            if let Some(prev) = &prev_chain {
+                if *prev != chain {
+                    return None;
+                }
+            } else {
+                prev_chain = Some(chain.clone());
+            }
+            // Ancestor styles must all be swap-safe (the probe
+            // checks leaves; the chain is where distribution
+            // would bite). Definite or clamped ancestor heights
+            // would absorb/clamp the delta instead of flowing it
+            // — slow path. Only the child ON the chain matters
+            // per level (siblings shift, they don't resize), so
+            // this is O(chain), never O(children): scanning the
+            // root's 100k children here cost ~7 ms at 100k.
+            let mut child_on_chain = leaf;
+            for &anc in &chain {
+                let st = styles.get(&anc)?;
+                if !swap_safe_style(st) {
+                    return None;
+                }
+                if !matches!(st.height, Length::Auto)
+                    || !matches!(st.min_height, Length::Auto)
+                    || !matches!(st.max_height, Length::Auto)
+                {
+                    return None;
+                }
+                if let Some(cst) = styles.get(&child_on_chain)
+                    && !matches!(cst.height, Length::Auto)
+                {
+                    return None;
+                }
+                child_on_chain = anc;
+            }
+            // A widened Content leaf (dw != 0) would widen
+            // shrink-to-fit ancestors; the swap propagates width
+            // deltas only locally, so reject when any ancestor's
+            // width is auto-sized.
+            let widened = match self.measure_mode(arena, styles, leaf) {
+                WidthMode::Content => {
+                    let nb_w = new_size.0 + extra_w;
+                    (nb_w - old_rect.width) != 0.0
+                }
+                WidthMode::Stretched => false,
+            };
+            if widened {
+                for &anc in &chain {
+                    if let Some(st) = styles.get(&anc)
+                        && matches!(st.width, Length::Auto)
+                    {
+                        return None;
+                    }
+                }
+            }
+            plans.push(Planned {
+                leaf,
+                text: text.clone(),
+                tstyle,
+                tal,
+                avail_w_bits: avail_w.max(0.0).to_bits(),
+                new_bb,
+                content_size: new_size,
+                chain,
+            });
+        }
+        // Phase 2: commit.
+        let visited = self.dirty_path_len();
+        self.dirty_nodes.clear();
+        for p in &plans {
+            self.measure_memo.insert(
+                p.leaf,
+                MeasureMemo {
+                    text: p.text.clone(),
+                    style: p.tstyle,
+                    align: p.tal,
+                    available_width_bits: p.avail_w_bits,
+                    // Memo semantics: content size (the slow
+                    // path's measure closure hands this to Taffy,
+                    // which adds padding/border itself).
+                    size: p.content_size,
+                },
+            );
+            let old = self.rects.get(&p.leaf).copied();
+            let Some(old) = old else { continue };
+            let dw = p.new_bb.0 - old.width;
+            let dh = p.new_bb.1 - old.height;
+            if let Some(r) = self.rects.get_mut(&p.leaf) {
+                r.width = p.new_bb.0;
+                r.height = p.new_bb.1;
+            }
+            if dw == 0.0 && dh == 0.0 {
+                continue;
+            }
+            // Propagate along the (single) chain, leaf upward:
+            // child_on_path is a direct child of each ancestor in
+            // turn, so following-sibling shifting is exact.
+            let mut child_on_path = p.leaf;
+            for &anc in &p.chain {
+                let Some(anc_style) = styles.get(&anc) else {
+                    break;
+                };
+                // Block containers flow vertically regardless of
+                // the (meaningless for block) flex_direction
+                // default. Flex containers here are column-only
+                // (swap_safe_style), so "not flex-row" == vertical.
+                let vertical = anc_style.display == CssDisplay::Block
+                    || anc_style.flex_direction == FlexDirection::Column;
+                if let Some(r) = self.rects.get_mut(&anc) {
+                    if vertical {
+                        r.height += dh;
+                    } else {
+                        r.width += dw;
+                    }
+                }
+                let shift = if vertical { (0.0, dh) } else { (dw, 0.0) };
+                if shift.0 != 0.0 || shift.1 != 0.0 {
+                    let Some(anc_node) = arena.get(anc) else {
+                        break;
+                    };
+                    let mut seen = false;
+                    for &sib in &anc_node.children {
+                        if sib == child_on_path {
+                            seen = true;
+                            continue;
+                        }
+                        if seen {
+                            shift_subtree(&mut self.rects, arena, sib, shift);
+                        }
+                    }
+                }
+                child_on_path = anc;
+            }
+        }
+        self.last_visited = visited;
+        self.dirty_snapshot.clear();
+        let root_size = self
+            .root_id
+            .and_then(|r| self.rects.get(&r))
+            .map_or((0.0, 0.0), |r| (r.width, r.height));
+        Some(TreeLayout {
+            rects: self.rects.clone(),
+            root_size,
+            nodes_visited: self.last_visited,
+        })
+    }
+}
+
+/// Width mode of a dirty text leaf (see [`WidthMode`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidthMode {
+    /// Container owns the width (block fill / flex-column stretch):
+    /// only the height changes.
+    Stretched,
+    /// Leaf sizes to its measured content.
+    Content,
+}
+
+/// True when a container style makes the stable-swap's delta
+/// propagation exact: vertical flow (column/block, never a
+/// reverse variant), no main-axis distribution, no wrap, and no
+/// cross-axis alignment that re-centres content when a sibling
+/// resizes. Anything else takes the slow path.
+fn swap_safe_style(s: &ComputedStyle) -> bool {
+    use rs_style::computed::{AlignContent, AlignItems, FlexWrap, JustifyContent};
+    if s.display == CssDisplay::Grid {
+        return false;
+    }
+    match s.display {
+        CssDisplay::Flex => match s.flex_direction {
+            FlexDirection::Column => {}
+            _ => return false,
+        },
+        CssDisplay::Block => {}
+        _ => return false,
+    }
+    if s.flex_wrap != FlexWrap::NoWrap {
+        return false;
+    }
+    if !matches!(
+        s.justify_content,
+        JustifyContent::Normal | JustifyContent::FlexStart
+    ) {
+        return false;
+    }
+    if !matches!(
+        s.align_items,
+        AlignItems::Normal | AlignItems::Stretch | AlignItems::FlexStart
+    ) {
+        return false;
+    }
+    if !matches!(
+        s.align_content,
+        AlignContent::Normal | AlignContent::Stretch | AlignContent::FlexStart
+    ) {
+        return false;
+    }
+    true
+}
+
+fn padding_px(l: Length) -> f32 {
+    match l {
+        Length::Px(v) => v,
+        _ => 0.0,
+    }
+}
+
+/// Shift a whole subtree's stored rects by `delta` (stable swap).
+fn shift_subtree(
+    rects: &mut HashMap<NodeId, Rect>,
+    arena: &NodeArena,
+    root: NodeId,
+    delta: (f32, f32),
+) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(r) = rects.get_mut(&id) {
+            r.x += delta.0;
+            r.y += delta.1;
+        }
+        if let Some(n) = arena.get(id) {
+            stack.extend(n.children.iter().copied());
+        }
+    }
+}
+
+/// Walk from the arena root refreshing stored rects along the
+/// dirty path; prune subtrees whose stored rect still matches the
+/// fresh absolute position and which contain no dirty node.
+fn refresh_rects(
+    tree: &TaffyTree<NodeId>,
+    map: &HashMap<NodeId, taffy::NodeId>,
+    arena: &NodeArena,
+    root: Option<NodeId>,
+    rects: &mut HashMap<NodeId, Rect>,
+    dirty: &std::collections::HashSet<NodeId>,
+) {
+    let Some(root) = root else { return };
+    // Nodes on a dirty path (dirty + ancestors): always descend.
+    let mut on_path: std::collections::HashSet<NodeId> = dirty.clone();
+    for &id in dirty {
+        let mut cur = arena.get(id).and_then(|n| n.parent);
+        while let Some(par) = cur {
+            if !on_path.insert(par) {
+                break;
+            }
+            cur = arena.get(par).and_then(|n| n.parent);
+        }
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "visit walks the taffy tree with an accumulated origin;                   bundling the offsets would churn every recursive call site"
+    )]
+    fn visit(
+        tree: &TaffyTree<NodeId>,
+        map: &HashMap<NodeId, taffy::NodeId>,
+        arena: &NodeArena,
+        rects: &mut HashMap<NodeId, Rect>,
+        on_path: &std::collections::HashSet<NodeId>,
+        id: NodeId,
+        ox: f32,
+        oy: f32,
+    ) {
+        let Some(&tv) = map.get(&id) else {
+            // Elided (display:none subtree): prune stale rects.
+            let mut stack = vec![id];
+            while let Some(cur) = stack.pop() {
+                rects.remove(&cur);
+                if let Some(n) = arena.get(cur) {
+                    stack.extend(n.children.iter().copied());
+                }
+            }
+            return;
+        };
+        let Ok(layout) = tree.layout(tv) else {
+            return;
+        };
+        let abs = Rect::new(
+            ox + layout.location.x,
+            oy + layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
+        let unchanged = rects.get(&id) == Some(&abs);
+        if unchanged && !on_path.contains(&id) {
+            return; // clean subtree: cached Taffy locs produced these rects
+        }
+        rects.insert(id, abs);
+        if let Some(node) = arena.get(id) {
+            for &c in &node.children {
+                visit(tree, map, arena, rects, on_path, c, abs.x, abs.y);
+            }
+        }
+    }
+    visit(tree, map, arena, rects, &on_path, root, 0.0, 0.0);
 }
 
 /// [`LayoutTree::compute`] is the entry; text-style label helper

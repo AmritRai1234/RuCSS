@@ -64,7 +64,13 @@ pointer-events/disabled, coalesced hover, capture clicks, bubbling
 with `stop_propagation` in one batch, Tab focus with
 `:focus-visible`, grapheme-cluster text editing with caret blink on a
 timer wake, CSS `cursor:` through winit — all counter-asserted in
-`crates/rs-layout/tests/input.rs`)**; the `component!`
+`crates/rs-layout/tests/input.rs`), and M6.1 (incremental display
+list: per-node paint chunks rebuilt only when dirty, glyph runs
+shared behind `Arc`, composite changes update per-node uniforms with
+zero chunk rebuilds, one compose per frame, and a persistent-Taffy
+measure-stable fast path — structural cost flat at 1k/10k/100k,
+release wall-clock 0.032/0.249/7.73 ms per change vs
+0.52/17.6/248 ms before)**; the `component!`
 macro above is still a stub — real expansion lands at M8. M2 parses
 real CSS with lightningcss (error
 recovery: unknown properties warn with file/line and styling
@@ -87,7 +93,7 @@ signal→display-list benchmark.
 | `rs-macro` | `component!` proc-macro | stub → M8/M9 |
 | `rs-reactive` | Signals, memos, effects (thread-local runtime) | M5 |
 | `rs-style` | CSS parse, selector match, computed style | M2 |
-| `rs-layout` | Taffy integration: persistent tree, paint cache, dirty pipeline, input dispatch | M2→M6 |
+| `rs-layout` | Taffy integration: persistent tree, chunked paint cache, dirty pipeline, input dispatch | M2→M6.1 |
 | `rs-render` | Display list, wgpu renderer, text | M0 clear → M1+ |
 | `rs-platform` | winit window, event loop, `Session` (owns the pipeline) | M0→M6 |
 | `rs-dev` | Hot-reload watcher (dev feature only) | M4/M9 |

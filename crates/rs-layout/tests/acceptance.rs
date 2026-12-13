@@ -327,19 +327,89 @@ fn class_hole_toggle_exact_numbers() {
     assert_eq!(pipe.restyles - r2, 0);
 }
 
-/// M5 follow-up 4 (reviewer): scaling of one text change at
-/// 1k / 10k / 100k nodes. Layout visits stay flat (changed path
-/// only — the structural assertion). Wall-clock is printed for the
-/// report; the only hard assert is the debug-generous bound the
-/// existing benchmark uses. Paint compose walks the tree (O(N)
-/// display-list emission), so frame cost grows linearly — measured
-/// and recorded in decisions.md; an incremental display list is
-/// deferred work, not silent.
+/// M5 follow-up 4 (reviewer), M6.1 split: STRUCTURAL scaling —
+/// one text change at 1k nodes touches exactly the changed path
+/// (visited == 2, one reshape, one fragment rebuild, ONE compose)
+/// regardless of tree size, in the fast debug suite. The wall-
+/// clock bench below is `#[ignore]`d (release-mode CI step);
+/// keeping this part cheap is what makes the debug suite run in
+/// seconds again.
 #[test]
-fn scaling_one_change_1k_10k_100k() {
+fn scaling_structural_flat_1k() {
     let _guard = rs_reactive::install_runtime();
     rs_reactive::set_defer_flush(false);
-    for n in [1_000usize, 10_000, 100_000] {
+    let n = 1_000usize;
+    let mut a = NodeArena::new();
+    let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
+    let mut dynamic = root;
+    for i in 0..n {
+        let t = a.create(NodeKind::Text(format!("static {i}")), Some(root));
+        if i == n / 2 {
+            dynamic = t;
+        }
+    }
+    let (rules, w) = parse_stylesheet(CSS, "scaling.css");
+    assert!(w.is_empty(), "{w:?}");
+    let mut pipe = Pipeline::new(a, rules);
+    let sig = rs_reactive::Signal::new("hello".to_string());
+    let _hole = pipe.bind_text(dynamic, sig.clone());
+    let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
+    assert_eq!(outcome, FrameOutcome::Drew, "initial frame");
+    let shape0 = pipe.engine().shaping_runs();
+    let frag0 = pipe.paint_cache().fragments_rebuilt();
+    let composes0 = pipe.paint_cache().composes();
+
+    // One change: exact structural numbers, no wall-clock assert.
+    sig.set("world".to_string());
+    let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
+    assert_eq!(outcome, FrameOutcome::Drew);
+    assert_eq!(pipe.last_layout_visited, 2, "changed path only");
+    assert_eq!(
+        pipe.engine().shaping_runs() - shape0,
+        1,
+        "exactly one reshape"
+    );
+    assert_eq!(
+        pipe.paint_cache().fragments_rebuilt() - frag0,
+        1,
+        "exactly one fragment rebuilt"
+    );
+    // M6.1 step-4 regression: a layout-affecting frame composes
+    // the display list exactly ONCE (hover re-eval used to
+    // compose, then discard, then compose again).
+    assert_eq!(
+        pipe.paint_cache().composes() - composes0,
+        1,
+        "one compose per frame"
+    );
+    // Same-value write: zero of everything, including composes.
+    sig.set("world".to_string());
+    let (outcome, cmds) = pipe.frame((280.0, 4_000_000.0));
+    assert_eq!(outcome, FrameOutcome::Clean);
+    assert!(cmds.is_empty());
+    assert_eq!(pipe.paint_cache().composes() - composes0, 1);
+}
+
+/// M6.1 wall-clock scaling bench (release, `#[ignore]` by default
+/// so the debug suite stays fast; run in CI with
+/// `cargo test --release ... -- --ignored`).
+///
+/// Per-change cost at 1k/10k/100k nodes. Measured M6.1 (release):
+/// 0.032 / 0.249 / 7.73 ms — vs pre-M6.1 0.52 / 17.6 / 248 ms.
+/// Structural work is flat (visited 2, reshapes 1, fragments 1,
+/// composes 1 per change at every scale — see the fast test
+/// above). The residual linear term is constructing the returned
+/// whole-scene Vec<DrawCmd> (O(cmds) by construction; ~100k
+/// pointer-sized copies at 100k nodes ≈ 7 ms) — streaming chunks
+/// to the GPU is M7 renderer work. Bounds are generous (≈3-4×
+/// measured) so CI catches a regression back toward the old
+/// numbers without flaking on a loaded runner.
+#[test]
+#[ignore = "release bench: cargo test --release -p rs-layout --test acceptance scaling_wallclock -- --ignored"]
+fn scaling_wallclock_1k_10k_100k() {
+    let _guard = rs_reactive::install_runtime();
+    rs_reactive::set_defer_flush(false);
+    for (n, bound_ms) in [(1_000usize, 1.0), (10_000, 2.0), (100_000, 30.0)] {
         let mut a = NodeArena::new();
         let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
         let mut dynamic = root;
@@ -388,15 +458,9 @@ fn scaling_one_change_1k_10k_100k() {
             frags, reps as u64,
             "n={n}: exactly one fragment rebuilt per change"
         );
-        // Generous fail-loud bound on the DOCUMENTED linear term
-        // (whole-tree display-list compose, see decisions.md):
-        // per_ms <= 0.01*N + slack. The structural counters above
-        // (visited/reshapes/fragments) are the hard guarantee; this
-        // only catches an accidental superlinear regression.
-        let bound = 0.01 * n as f64 + 50.0;
         assert!(
-            per_ms < bound,
-            "n={n}: {per_ms:.3} ms/change (bound {bound})"
+            per_ms < bound_ms,
+            "n={n}: {per_ms:.3} ms/change (bound {bound_ms} ms; M6.1              measured ~0.03/0.25/7.7 ms at 1k/10k/100k — a failure              here means the whole-tree recompose regressed)"
         );
     }
 }

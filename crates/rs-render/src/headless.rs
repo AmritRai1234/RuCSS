@@ -314,7 +314,7 @@ pub fn probe_scene() -> Vec<DrawCmd> {
         TextAlign::Start,
         f32::INFINITY,
     );
-    let glyphs: Vec<PlacedGlyph> = shaped.glyphs;
+    let glyphs: std::sync::Arc<[PlacedGlyph]> = shaped.glyphs.into();
     vec![
         DrawCmd::RoundedRect {
             x: 20.0,

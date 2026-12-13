@@ -129,7 +129,7 @@ pub fn append_overlay(
         scene.push(DrawCmd::TextRun {
             x: BAR_X + BAR_PAD_X,
             y: BAR_Y + BAR_PAD_Y,
-            glyphs: std::mem::take(&mut shaped.glyphs),
+            glyphs: std::sync::Arc::from(std::mem::take(&mut shaped.glyphs).into_boxed_slice()),
             color: [1.0, 1.0, 1.0, 1.0],
         });
     }

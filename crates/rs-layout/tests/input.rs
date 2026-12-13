@@ -676,3 +676,143 @@ fn hover_survives_reload_styles() {
     pipe.frame((800.0, 600.0));
     assert_eq!(pipe.input.focused(), Some(btn), "focus survives reload");
 }
+
+/// M6.1 smaller item 1 (lock-in): a `pointer-events: none` or
+/// `disabled` ancestor makes its WHOLE subtree unhittable today
+/// — CSS would let a child opt back in with
+/// `pointer-events: auto`, but the current simplification
+/// (`hit_node` early-returns before recursing) is locked in here
+/// so changing it later is a deliberate, reviewed decision.
+#[test]
+fn pointer_events_and_disabled_skip_whole_subtrees() {
+    let mut a = NodeArena::new();
+    let root = a.create(NodeKind::element("div").with_classes(&["root"]), None);
+    // pointer-events:none subtree (child re-enables in CSS).
+    let nope = a.create(NodeKind::element("div").with_classes(&["nope"]), Some(root));
+    let nope_child = a.create(
+        NodeKind::element("button").with_classes(&["auto"]),
+        Some(nope),
+    );
+    // disabled subtree (child is itself enabled).
+    let dis = a.create(
+        NodeKind::element("div").with_classes(&["disbox"]),
+        Some(root),
+    );
+    let dis_child = a.create(
+        NodeKind::element("button").with_classes(&["auto"]),
+        Some(dis),
+    );
+    if let Some(n) = a.get_mut(dis) {
+        n.interaction.disabled = true;
+    }
+    let css = r#"
+.root { width: 400px; height: 400px; }
+.nope { pointer-events: none; width: 120px; height: 80px; background: #ef4444; }
+.auto { pointer-events: auto; width: 80px; height: 40px; background: #22aa66; }
+.disbox { width: 120px; height: 80px; background: #333333; }
+"#;
+    let (rules, w) = parse_stylesheet(css, "subtree.css");
+    assert!(w.is_empty(), "{w:?}");
+    let mut pipe = Pipeline::new(a, rules);
+    pipe.frame((800.0, 600.0));
+
+    // Child opted back in with pointer-events:auto, but the
+    // parent's `none` still wins: the whole subtree is inert.
+    let (x, y, w2, h2) = pipe.rect_of(nope_child);
+    assert!(w2 > 0.0 && h2 > 0.0, "child has a box");
+    let hit = pipe.hit_at(x + w2 / 2.0, y + h2 / 2.0);
+    assert_ne!(
+        hit,
+        Some(nope_child),
+        "pointer-events:none parent skips subtree (CSS opt-in deferred)"
+    );
+
+    // Same for a disabled container over an enabled child.
+    let (x, y, w2, h2) = pipe.rect_of(dis_child);
+    assert!(w2 > 0.0 && h2 > 0.0, "child has a box");
+    let hit = pipe.hit_at(x + w2 / 2.0, y + h2 / 2.0);
+    assert_ne!(
+        hit,
+        Some(dis_child),
+        "disabled parent skips subtree (documented simplification)"
+    );
+}
+
+/// M6.1 smaller item 4: the resolved cursor for the hovered node
+/// is observable as a value (winit can't be observed headless).
+/// `cursor: pointer` on the button, `cursor: text` on the field,
+/// and a `not-allowed` element all resolve through
+/// `InputDispatcher::cursor_for_hover`; no hover resolves to
+/// `Default`.
+#[test]
+fn cursor_value_for_hovered_node() {
+    use rs_style::Cursor;
+    let (mut fx, _sig, _clicks, _count) = build();
+    let pipe = &mut fx.pipe;
+
+    // No hover yet -> Default.
+    assert_eq!(
+        pipe.input
+            .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
+        Cursor::Default
+    );
+
+    // Hover the button -> Pointer (from `.btn { cursor: pointer }`).
+    let (bx, by, bw, bh) = pipe.rect_of(fx.btn);
+    pipe.dispatch(InputEvent::PointerMove {
+        x: bx + bw / 2.0,
+        y: by + bh / 2.0,
+    });
+    pipe.frame((800.0, 600.0));
+    assert_eq!(
+        pipe.input
+            .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
+        Cursor::Pointer
+    );
+
+    // Hover the text field -> Text (`.field { cursor: text }`).
+    let (fx_x, fy, fw, fh) = pipe.rect_of(fx.field);
+    pipe.dispatch(InputEvent::PointerMove {
+        x: fx_x + fw / 2.0,
+        y: fy + fh / 2.0,
+    });
+    pipe.frame((800.0, 600.0));
+    assert_eq!(
+        pipe.input
+            .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
+        Cursor::Text
+    );
+
+    // An ENABLED element with `cursor: not-allowed` resolves to
+    // NotAllowed (the disabled fixture button can't hover, so it
+    // never demonstrates this — own mini-fixture).
+    {
+        let mut a = NodeArena::new();
+        let root = a.create(NodeKind::element("div").with_classes(&["root"]), None);
+        let na = a.create(NodeKind::element("div").with_classes(&["na"]), Some(root));
+        let css = ".root{width:300px;height:200px} \
+                   .na{cursor:not-allowed;width:100px;height:50px}";
+        let (rules, _) = parse_stylesheet(css, "na.css");
+        let mut p2 = Pipeline::new(a, rules);
+        p2.frame((800.0, 600.0));
+        let (x, y, w2, h2) = p2.rect_of(na);
+        p2.dispatch(InputEvent::PointerMove {
+            x: x + w2 / 2.0,
+            y: y + h2 / 2.0,
+        });
+        p2.frame((800.0, 600.0));
+        assert_eq!(
+            p2.input.cursor_for_hover(&p2.arena_ref(), p2.styles()),
+            Cursor::NotAllowed
+        );
+    }
+
+    // Leave the window -> hover clears -> Default again.
+    pipe.dispatch(InputEvent::PointerLeave);
+    pipe.frame((800.0, 600.0));
+    assert_eq!(
+        pipe.input
+            .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
+        Cursor::Default
+    );
+}

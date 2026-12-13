@@ -119,16 +119,23 @@ fn persistent_tree_matches_rebuild_on_initial_tree() {
     assert_same(&got.rects, &want.rects, "initial");
 }
 
-#[test]
-fn differential_fuzz_persistent_vs_rebuild() {
+/// One fuzz run: `seed` drives the mutation sequence; `swap` picks
+/// the tree mode. Both modes must match the rebuild reference at
+/// every step — and therefore each other (follow-up 2: the swap is
+/// the riskiest code in the repo, so it gets run against the full
+/// pass in both directions, 20 seeds x 300 steps, here in the
+/// default suite).
+fn fuzz_run(seed: u64, swap: bool) {
     let (mut arena, root) = initial_arena();
     let (rules, w) = parse_stylesheet(CSS, "t.css");
     assert!(w.is_empty(), "{w:?}");
     let mut styles = compute_styles(&arena, &rules);
     let mut tree = LayoutTree::new(&arena, &styles);
+    tree.set_swap_enabled(swap);
+    assert_eq!(tree.swap_enabled(), swap);
     let mut engine_p = TextEngine::new();
     let mut engine_r = TextEngine::new();
-    let mut rng = Rng(0x5eed_1234_9876_5432);
+    let mut rng = Rng(seed);
 
     let texts = [
         "alpha",
@@ -257,18 +264,37 @@ fn differential_fuzz_persistent_vs_rebuild() {
 
         let live = tree.compute(&arena, &styles, &mut engine_p, (300.0, 600.0));
         let want = compute_layout(&arena, &styles, &mut engine_r, (300.0, 600.0));
-        assert_same(
-            &live.rects,
-            &want.rects,
-            &format!("step {step} ({op_desc})"),
-        );
+        // Replay context on failure: seed + mode + step + op fully
+        // determines the mutation sequence (xorshift Rng).
+        let ctx = format!("seed={seed:#x} swap={swap} step={step} ({op_desc})");
+        assert_same(&live.rects, &want.rects, &ctx);
         assert!(
             (live.root_size.0 - want.root_size.0).abs() < 0.02
                 && (live.root_size.1 - want.root_size.1).abs() < 0.02,
-            "step {step} ({op_desc}): root_size live {:?} != rebuild {:?}",
+            "{ctx}: root_size live {:?} != rebuild {:?}",
             live.root_size,
             want.root_size
         );
+    }
+}
+
+#[test]
+fn differential_fuzz_persistent_vs_rebuild() {
+    // Default seed, both modes — swap divergences (swap=true) and
+    // persistent-tree divergences (swap=false) fail independently.
+    fuzz_run(0x5eed_1234_9876_5432, true);
+    fuzz_run(0x5eed_1234_9876_5432, false);
+}
+
+#[test]
+fn differential_fuzz_many_seeds_both_modes() {
+    // 20 seeds x 300 steps x 2 modes (follow-up 2). Deterministic
+    // seeds derived from the base seed so a failure prints the exact
+    // replayable (seed, swap) pair in its context string.
+    for i in 0..20_u64 {
+        let seed = 0x5eed_1234_9876_5432 ^ (i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        fuzz_run(seed, true);
+        fuzz_run(seed, false);
     }
 }
 
