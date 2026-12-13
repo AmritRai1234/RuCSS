@@ -1550,3 +1550,89 @@ difference (mandatory name) noted where the example is quoted.
 - **D9** Both `.cond(expr)` classes and a full-list `class(expr)`
   hole (union semantics) — or defer the latter? Recommend include.
 - **D10** `image`/`scroll` tags are semantic-only in v1.
+
+### Amendments on review (2026-12-13, reviewer)
+
+- **D1 corrected (reviewer catch):** `component! Counter { … }` is
+  invalid Rust — an invocation must be `name!` then a delimiter, so
+  the name goes **inside** the braces as the first token:
+  `component! { Counter  state count = 0; view { … } style { … } }`.
+  Name mandatory; two components per file works; trybuild "missing
+  name" case targets this form. (Owner to confirm the form.)
+- **Span probe (reviewer asked; ran 2026-12-13, real expansion, both
+  toolchains):** stable `Span::start()/end()` return **real**
+  positions (line 3, col 4 — 1-based line, 0-based column) on stable
+  1.98.1 *and* nightly; only `byte_range()` is `0..0` on stable.
+  D4 line/col slicing from the source file therefore works on
+  stable; dev metadata keeps (file, line/col ranges) but also stores
+  `(file, component_name)` as the primary key, because M9's
+  re-read + `syn::parse_file` outside a macro is the robust path.
+  Scope-id hash input normalizes path separators (`/` everywhere)
+  before hashing. Warnings pre-M9: "component Counter, style block,
+  line N in file" (exact, thanks to real line numbers) — no
+  degradation needed.
+- **D5 corrected:** **no token scanning for identifier cloning.**
+  State/memo handles are `Copy`, so hole closures capture them by
+  value in the `move` closure; nothing is cloned from token
+  analysis. Inline format args (`format!("{count} items")`) work
+  because the tokens pass through verbatim. Only non-`Copy` values
+  (props handles, `Rc` helpers) are captured, by construction, not
+  by scanning. Tests: inline format args; handler shadowing a state
+  name with its own parameter.
+- **D8 resolved — preferred fix adopted:** every prop is a read-only
+  reactive handle. The macro wraps each prop expression in a `Memo`
+  (computed from the expression, which reads parent signals;
+  generated once per use site, parent scope). Child code reads
+  `title.get()`. Any parent expression — `name.get()`,
+  `format!(…)`, a memo — stays live. Prop handles are `Memo<T>`
+  (`Copy`); `Signal<T>` props pass through as `Memo` backed by the
+  signal read so one uniform type. Unused prop slots = one memo
+  created, never read, no subscriptions (lazy — verify: `Memo::new`
+  must not evaluate eagerly; add a test asserting no effect runs
+  until first `get()`).
+- **D2 approved** + shim deleted before M10 (recorded). Release
+  bench numbers before the split (2026-12-13, release, scaling
+  wall-clock): **0.041 / 0.369 / 11.614 ms @ 1k/10k/100k**,
+  visited=2 throughout — will be pasted into the `m8.0` commit
+  message beside the after numbers.
+- **D7 approved** + requests: same-key/changed-non-Signal-field
+  footgun documented (README + decisions); **debug-only warning**
+  (`debug_assert`-style `eprintln!` under `cfg(debug_assertions)`
+  acceptable, or a metrics counter — reuse `Counters` if trivial)
+  on duplicate keys; keyed diff uses a real minimal-move algorithm
+  (LIS-based, like DOM reconcilers); reverse-order test counts
+  moves (expect n−1 moves for a full reversal under LIS, 0
+  recreations, 0 reshapes).
+- **Gap 1 — keyframe scoping:** runtime renames `@keyframes` rules
+  to `<name>@<scope_id>` and rewrites `animation-name` /
+  `animation` shorthand references in that scope's declarations.
+  Test: two components, both `@keyframes pulse`, different stops →
+  each animates per its own stops.
+- **Gap 2 — `:global(...)` escape hatch:** `:global(sel)` compounds
+  are emitted unscattered (their inner selector used as-is, no scope
+  class inserted). Needed for theming rules (e.g. dark-mode class on
+  root). CSS variables already inherit correctly — unaffected.
+- **Gap 3 — unmount during dispatch:** arena subtree removal is
+  deferred until the current dispatch batch finishes (pipeline
+  `pending_removals` queue, applied at the existing structural
+  step). Test: a button's `on_click` flips an `if` containing
+  itself; dispatch completes, node gone next frame, no panic, no
+  handlers fired on the dead node.
+- **Gap 4 (M8.1 borrow discipline):** wrapping `InputDispatcher` in
+  `Rc<RefCell>` is safe only if **no borrow is held across any user
+  closure** — same three-phase rule as M5. Explicit in the M8.1
+  code: take handler `Rc`s out, drop the borrow, run closures, then
+  re-borrow to commit. Test: handler that mounts new nodes (via
+  `MountCtx`) during dispatch.
+- **Gap 5 — cascade note:** scoped rules gain one class of
+  specificity per compound, so scoped `.card` always beats global
+  `.card`. Stated in README + `deferred.md`? (docs, M8.3.)
+- **Gap 6 — trybuild pinning:** trybuild cases run **only on the
+  CI-pinned stable** (local nightly run documented as
+  expected-to-differ); each case targets a message the macro itself
+  writes (span + text ours; rustc's own wording only where
+  unavoidable, e.g. missing-brace EOF). `TRYBUILD=overwrite`
+  update step documented in README/decisions.
+
+**Owner confirmations needed:** D1 first-token form; D8 preferred
+fix (memo-backed props). On confirmation, M8.0 starts immediately.
