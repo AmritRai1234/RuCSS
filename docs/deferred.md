@@ -22,7 +22,11 @@ here with the milestone that will revisit it.
 - `component!` real expansion — stub at M0, real at M8 (§7/§12 M8).
 - Reactive primitives behaviour — placeholders at M0, real at M5 (§6).
 - Text shaping — M3 (§9). (CSS parser/matcher landed at M2.)
-- CSS file hot reload — M4 (§11). Macro hot reload — M9 (§11).
+- ~~CSS file hot reload~~ — **landed at M4** (§11): directory watch +
+  30 ms debounce + read-retry, EventLoopProxy wake (no polling),
+  diff restyle with per-category dirty flags, two-level errors with
+  overlay, `notify` behind the `hot-reload` feature. Macro (Rust
+  source) hot reload is still M9 (§11).
 - UI kit + demo app — M10 (§12).
 
 ## M2 approximations (recorded, not silent)
@@ -71,5 +75,12 @@ here with the milestone that will revisit it.
   paging design); paint resolves `%` padding on text nodes against
   the node's own width (layout itself is exact inside Taffy). The
   line-breaker diverges from Chromium at some widths (120px:
-  ours 5 lines vs Chromium 4) — accepted engine difference, see
-  `docs/decisions.md` (M3).
+  ours 5 lines vs Chromium 4) — diagnosed (M3.1): cosmic's breaker
+  faithfully reproduces greedy wrap from its own advances, so the
+  cause is harfrust vs Chromium advance measurement, not breaker
+  logic; see `docs/decisions.md` (M3/M3.1).
+- **`overflow-wrap` / `word-break` unsupported (M3.1):**
+  `overflow-wrap` is not parsed at all (falls to the unknown-property
+  warning path); `word-break` is in the known-but-uninterpreted list
+  and silently ignored. Neither has any effect on breaking long
+  words — revisit if long-URL/ID overflow becomes a real UI case.

@@ -23,20 +23,14 @@ static DISPLAY_LIST_REBUILDS: AtomicU64 = AtomicU64::new(0);
 /// visible until the persistent tree lands (deadline: M5).
 static LAYOUT_PASSES: AtomicU64 = AtomicU64::new(0);
 
-/// Text shaping runs (M3): one per `TextEngine::shape` cache miss —
-/// i.e. per (text, font, width) combination actually shaped. Cache
-/// hits do not increment it, so tests can assert an unchanged text
-/// node is not reshaped (review instruction for M3).
-static SHAPING_RUNS: AtomicU64 = AtomicU64::new(0);
-
-/// Number of text shaping runs since startup.
-pub fn shaping_runs() -> u64 {
-    SHAPING_RUNS.load(Ordering::Relaxed)
-}
-
-pub(crate) fn inc_shaping() {
-    SHAPING_RUNS.fetch_add(1, Ordering::Relaxed);
-}
+// NOTE (M3.1, review item 2): the shaping counter used to live here as
+// a process-global static, which forced tests to serialize on a
+// mutex and made per-app assertions ("this instance reshaped
+// nothing", M5) impossible. It now lives on `TextEngine`
+// (`text::TextEngine::shaping_runs()`), per-instance. The counters
+// below (frames/rebuilds/layout passes) remain process-global for
+// now — they have no engine-like owner yet; M5's app context is
+// the natural home when one exists.
 
 /// Number of frames drawn since startup.
 pub fn frames_drawn() -> u64 {

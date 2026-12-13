@@ -12,12 +12,14 @@ pub mod cascade;
 pub mod layout;
 pub mod node;
 pub mod paint;
+pub mod restyle;
 pub mod selector_match;
 
 pub use cascade::compute_styles;
 pub use layout::{LayoutResult, LayoutTextEngine, align_of, compute_layout, text_style_of};
 pub use node::{Node, NodeArena, NodeId, NodeKind};
 pub use paint::paint_snapshot;
+pub use restyle::{RestyleStats, apply_styles, apply_styles_with_stats, union_dirty};
 
 /// Borrowed node reference (arena + id) used by selector matching.
 pub type NodeRef<'a> = (&'a NodeArena, NodeId);

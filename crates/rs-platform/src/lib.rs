@@ -18,7 +18,17 @@
 //! not captured state, and the renderer's dirty check still decides
 //! whether a frame is drawn at all.
 
-use std::sync::Arc;
+//! M4: [`run_with_scene_wake`] also takes a thread-safe "wake" slot.
+//! The caller stores an `EventLoopProxy` send closure there (typically
+//! from a `CssWatcher` in `rs-dev`, called from its own thread) so the
+//! event loop wakes for hot reloads WITHOUT polling — `ControlFlow`
+//! stays `Wait` and idle CPU remains 0%. The App additionally supports
+//! a caller-supplied `on_wake` callback invoked on the loop thread
+//! when a wake arrives, which is where the app drains the watcher
+//! channel, restyles by diff, and requests the redraw. rs-platform
+//! itself knows nothing about files or notify.
+
+use std::sync::{Arc, OnceLock};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -47,6 +57,30 @@ const CLEAR: wgpu::Color = wgpu::Color {
 pub type SceneFn =
     Arc<dyn Fn(f32, f32, &mut rs_render::text::TextEngine) -> Vec<DrawCmd> + Send + Sync>;
 
+/// Placeholder user event for wakeups. The payload is unit: whoever
+/// wakes the loop (a watcher thread via `EventLoopProxy`) guarantees
+/// work is queued elsewhere (e.g. a channel the app drains in
+/// `on_wake`). One variant is enough because winit delivers wakes in
+/// order and the app drains all pending work per wake.
+#[derive(Clone, Copy, Debug)]
+pub struct WakeEvent;
+
+/// Shared wake slot: the app component stores a closure here (from
+/// [`run_with_scene_wake`]'s setup callback) that sends a
+/// [`WakeEvent`] through the event loop's proxy. Watcher threads hold
+/// a clone and call it; the send never blocks the caller.
+pub type WakeSlot = Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>;
+
+/// Setup callback run before the loop starts: receives the
+/// [`WakeSlot`] so the app can hand a clone of the stored send
+/// closure to a watcher thread.
+pub type WakeSetup = Arc<dyn Fn(&WakeSlot) + Send + Sync>;
+
+/// Wake handler run ON THE LOOP THREAD per wake. Receives a
+/// `request_redraw` closure: drain app queues (watcher channel),
+/// restyle by diff, then call it to repaint.
+pub type WakeHandler = Arc<dyn Fn(&dyn Fn()) + Send + Sync>;
+
 struct App {
     title: String,
     window: Option<Arc<Window>>,
@@ -54,16 +88,21 @@ struct App {
     scene_fn: SceneFn,
     /// Current logical→physical scale factor (HiDPI).
     scale_factor: f64,
+    /// Optional wake handler: drains app-side queues (watcher channel)
+    /// on the loop thread and requests a redraw. Invoked from
+    /// `user_event` only — never polled.
+    on_wake: Option<WakeHandler>,
 }
 
 impl App {
-    fn new(title: String, scene_fn: SceneFn) -> Self {
+    fn with_wake(title: String, scene_fn: SceneFn, on_wake: Option<WakeHandler>) -> Self {
         Self {
             title,
             window: None,
             renderer: None,
             scene_fn,
             scale_factor: 1.0,
+            on_wake,
         }
     }
 
@@ -82,7 +121,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<WakeEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return; // already created; guard against duplicate Resumed
@@ -114,6 +153,22 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: WakeEvent) {
+        // A watcher thread woke us (hot reload). The app drains its
+        // queue and restyles; we then redraw if a window exists.
+        // This is the ONLY path that runs app work without a window
+        // event — the loop itself still blocks in ControlFlow::Wait.
+        if let Some(on_wake) = &self.on_wake {
+            let window = self.window.clone();
+            let request_redraw = move || {
+                if let Some(w) = &window {
+                    w.request_redraw();
+                }
+            };
+            on_wake(&request_redraw);
         }
     }
 
@@ -165,9 +220,27 @@ pub trait ComponentName {
 /// list to paint. Until the node tree lands (M2), examples supply
 /// hand-built scenes through this seam.
 pub fn run_with_scene<C: ComponentName>(component: C, scene_fn: SceneFn) {
+    run_with_scene_wake(component, scene_fn, None, None);
+}
+
+/// Like [`run_with_scene`], plus the M4 hot-reload wake seam.
+///
+/// `setup` (if any) runs BEFORE the loop starts and receives a
+/// [`WakeSlot`]: store a send closure in it (the real proxy send is
+/// installed by this function once the event loop exists, so callers
+/// can capture the slot into a watcher thread before then).
+/// `on_wake` runs on the loop thread per wake and gets a
+/// `request_redraw` closure — drain queues there, restyle, then call
+/// it. No polling anywhere: `ControlFlow::Wait` is preserved.
+pub fn run_with_scene_wake<C: ComponentName>(
+    component: C,
+    scene_fn: SceneFn,
+    setup: Option<WakeSetup>,
+    on_wake: Option<WakeHandler>,
+) {
     let title = format!("RuSS — {}", C::NAME);
     let _ = component;
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<WakeEvent>::with_user_event().build() {
         Ok(el) => el,
         Err(e) => {
             eprintln!("rs: failed to create event loop: {e}");
@@ -175,7 +248,19 @@ pub fn run_with_scene<C: ComponentName>(component: C, scene_fn: SceneFn) {
         }
     };
     event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
-    let mut app = App::new(title, scene_fn);
+    // The wake slot: callers (watcher setup) fill it with a closure
+    // that sends WakeEvent through this loop's proxy. We install the
+    // real sender into the slot here — before setup runs — so the
+    // closure is callable from any thread immediately afterwards.
+    let slot: WakeSlot = Arc::new(OnceLock::new());
+    let proxy = event_loop.create_proxy();
+    let _ = slot.set(Arc::new(move || {
+        let _ = proxy.send_event(WakeEvent);
+    }) as Arc<dyn Fn() + Send + Sync>);
+    if let Some(setup) = &setup {
+        setup(&slot);
+    }
+    let mut app = App::with_wake(title, scene_fn, on_wake);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("rs: event loop error: {e}");
     }

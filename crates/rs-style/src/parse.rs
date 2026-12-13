@@ -126,8 +126,21 @@ fn is_known(name: &str) -> bool {
 
 /// A stylesheet-level problem: source location + message. RuSS never
 /// fails closed on CSS input — warnings are data, not errors.
+/// Severity of a [`CssWarning`] (M4 two-level definition): `Warning`
+/// = logged, stylesheet still applies (unknown property, recovered
+/// rule). `Error` = unparseable/broken file: the app keeps the last
+/// good stylesheet and shows the error overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CssLevel {
+    #[default]
+    Warning,
+    Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CssWarning {
+    /// Warning vs error level (M4).
+    pub level: CssLevel,
     pub filename: String,
     /// 1-based line (lightningcss reports 0-based; we normalize so
     /// humans and editors land on the right line).
@@ -138,11 +151,19 @@ pub struct CssWarning {
 
 impl std::fmt::Display for CssWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}:{}:{}: {}",
-            self.filename, self.line, self.column, self.message
-        )
+        if self.level == CssLevel::Error {
+            write!(
+                f,
+                "{}:{}:{}: error: {}",
+                self.filename, self.line, self.column, self.message
+            )
+        } else {
+            write!(
+                f,
+                "{}:{}:{}: {}",
+                self.filename, self.line, self.column, self.message
+            )
+        }
     }
 }
 
@@ -185,6 +206,7 @@ pub fn parse_stylesheet(code: &str, filename: &str) -> (Vec<StyleRuleOwned>, Vec
             return (
                 Vec::new(),
                 vec![CssWarning {
+                    level: CssLevel::Error,
                     filename: filename.to_string(),
                     line: e.loc.as_ref().map_or(1, |l| l.line + 1),
                     column: e.loc.as_ref().map_or(1, |l| l.column),
@@ -215,6 +237,7 @@ fn warning_from<'i>(
     filename: &str,
 ) -> CssWarning {
     CssWarning {
+        level: CssLevel::Error,
         filename: w
             .loc
             .as_ref()
@@ -354,6 +377,7 @@ fn flatten_block(
             .to_string();
         if !name.starts_with("--") && !is_known(&name) {
             warnings.push(CssWarning {
+                level: CssLevel::Warning,
                 filename: filename.to_string(),
                 line,
                 column: 1,
@@ -462,6 +486,28 @@ mod tests {
         assert!(warnings.iter().any(|w| w.filename == "bad.css"));
         assert!(warnings.iter().all(|w| w.line >= 1));
         let _ = rules;
+    }
+
+    #[test]
+    fn error_vs_warning_levels() {
+        // M4 two-level definition: lightningcss parse errors are
+        // Error level; unknown properties are Warning level.
+        let (_r, w) = parse_stylesheet(".a { frobnicate: 3; width: 12px; }", "x.css");
+        assert!(
+            w.iter()
+                .any(|x| x.level == CssLevel::Warning && x.message.contains("frobnicate")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter().all(|x| x.level != CssLevel::Error),
+            "unknown prop must not be an error: {w:?}"
+        );
+
+        let (_r, w2) = parse_stylesheet("{{{{ not css at all ;;", "x.css");
+        assert!(
+            w2.iter().any(|x| x.level == CssLevel::Error),
+            "garbage must be Error level: {w2:?}"
+        );
     }
 
     #[test]

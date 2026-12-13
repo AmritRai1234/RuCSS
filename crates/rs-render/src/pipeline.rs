@@ -89,9 +89,13 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     // Border band: inside the outer edge, outside (edge - border_width).
+    // fill_cov is 1 deep inside (inner_d << 0) and 0 in the band near the
+    // outer edge (inner_d > 0) — so we mix FROM border TO fill by it.
+    // (This was inverted until M3.1: the pixel harness caught interior
+    // probes returning the border color and band probes the fill color.)
     let inner_d = d + v.border_width;
-    let border_cov = 1.0 - smoothstep(-aa, aa, inner_d);
-    let col = mix(v.fill, v.border_color, border_cov);
+    let fill_cov = 1.0 - smoothstep(-aa, aa, inner_d);
+    let col = mix(v.border_color, v.fill, fill_cov);
     return vec4<f32>(col.rgb, col.a * coverage);
 }
 "#;

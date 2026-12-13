@@ -3,8 +3,9 @@
 //! M0: wgpu device/surface + solid clear. **M1 (this module):** display
 //! list → custom SDF rounded-rect pipeline (`pipeline.rs` +
 //! `display_list.rs`), render-on-demand with a dirty-scene cache, and
-//! instrumentation counters (`instrumentation.rs`). Shadows/gradients/
-//! text runs/clips/transforms extend `DrawCmd` from M2 on.
+//! M2 added CSS layout/paint into the display list; M3 added TextRun
+//! commands + glyph atlas (`text_pipeline.rs`) and the offscreen
+//! readback harness (`headless.rs`). Clips/transforms extend later.
 //!
 //! Frame legality (spec §6): a frame is drawn only when the scene is
 //! dirty. `redraw` with an unchanged scene is a no-op — that is what
@@ -12,6 +13,7 @@
 //! `instrumentation::frames_drawn()`.
 
 pub mod display_list;
+pub mod headless;
 pub mod instrumentation;
 pub mod pipeline;
 pub mod text;

@@ -69,6 +69,16 @@ taffy = { version = "0.16", features = ["flexbox", "block_layout", "grid"] }
 # embed one bundled font (Inter, OFL) instead of system fonts, so tests
 # are deterministic machine-to-machine.
 cosmic-text = "0.19"
+# M3.1 follow-up (fetched current, sparse index 2026-12-13): lru 0.16 \u2014
+# bounded shaping cache (drag-resize would otherwise mint unbounded
+# per-pixel-width entries). Hand-rolled Vec+bump is possible, but the
+# standard crate is less code to get wrong.
+lru = "0.16"
+# M4 addition (current crates.io per review instruction): notify 9 \u2014
+# filesystem watcher for CSS hot reload. rs-dev only, and only behind
+# the `hot-reload` feature: release builds must not pull it in
+# (verified with `cargo tree` in the M4 report).
+notify = "9"
 lightningcss = { version = "=1.0.0-alpha.72", features = ["into_owned"] }
 parcel_selectors = "0.28"
 static-self = "=0.1.2"

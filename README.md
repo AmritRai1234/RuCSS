@@ -45,8 +45,14 @@ Built milestone-by-milestone from
 (see its §12). **M0 (workspace + window), M1 (SDF drawing primitives,
 instrumentation counters, HiDPI), M2 (CSS style engine + Taffy layout)
 and M3 (text: bundled Inter, cosmic-text shaping, physical-size glyph
-atlas) are done**; the `component!` macro above is still a stub — real
-expansion lands at M8. M2 parses real CSS with lightningcss (error
+atlas) are done, plus the M3.1 follow-ups (bounded LRU shaping cache,
+per-instance shaping counter, offscreen pixel-test harness, line-break
+diagnosis in `decisions.md`) and M4 (CSS hot reload: directory watcher
++ debounce, event-loop wake with no polling, diff restyle — color edits
+are paint-only with zero layout passes — two-level errors with an
+overlay, `notify` behind the `hot-reload` feature)**; the `component!`
+macro above is still a stub — real expansion lands at M8. M2 parses
+real CSS with lightningcss (error
 recovery: unknown properties warn with file/line and styling
 continues), matches selectors via parcel_selectors/Servo lineage,
 cascades with specificity/order/inheritance/`var()`, and lays out with
@@ -78,6 +84,7 @@ cargo run --example rs-window   # M0: solid-color window (honest stub demo)
 cargo run --example rs-card     # M1: SDF rounded card + button, idle = 0% CPU
 cargo run --example rs-layout   # M2: CSS string -> cascade -> Taffy -> paint
 cargo run --example rs-text     # M3: styled text, wrap/reflow, sharp at 2x
+cargo run --example rs-hot      # M4: edit examples/hot.css live (color=paint-only, padding=relayout, broken syntax=overlay + last good kept)
 cargo test                      # workspace unit tests
 cargo clippy --all-targets -- -D warnings && cargo fmt --check
 ```

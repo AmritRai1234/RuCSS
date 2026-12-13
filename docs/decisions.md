@@ -205,10 +205,131 @@ examples, so reproducible builds beat library convention.
   `TextEngine` (the renderer's) is shared by layout, paint and
   raster through the platform `SceneFn`, so all three hit the same
   shaping cache.
-- **Chromium line-break divergence (accepted):** at 120px,
+- **Chromium line-break divergence (diagnosed, M3.1):** at 120px,
   cosmic-text wraps "the quick brown fox jumps over the lazy dog
   and runs far away" (16px/20px Inter) into 5 lines where Chromium
-  takes 4; both agree at 140px (4 lines). Different shaping engines
-  legitimately break lines differently at the margin; the text
-  fixtures (`text-wrap` at 140px, `text-spacing` at 600px) assert
-  agreement where the engines agree, within the suite's 0.75px.
+  takes 4; both agree at 140px (4 lines). We found the actual cause
+  rather than shrugging: a throwaway probe fed a hand-rolled greedy
+  word-wrap simulation with cosmic-text's OWN per-word advances
+  (space = 4.5px at 16px) and it reproduced cosmic's breaks EXACTLY
+  at 120px ("the quick" / "brown fox" / "jumps over the" /
+  "lazy dog and" / "runs far away"), 130px and 140px. So cosmic's
+  line breaker is faithful greedy wrap given its advances — the
+  divergence is advance measurement (harfrust shaping/kerning/
+  rounding vs Chromium's HarfBuzz stack), where small per-word
+  differences accumulate to roughly one word-width across a line
+  and flip the last break. It is NOT breaker tie-breaking,
+  trailing-space handling, hyphenation, or long-unbreakable-word
+  handling (this sentence has none of those). If line-fidelity
+  against browsers ever becomes a requirement, the fix lives in
+  shaping advances (or a browser-compatible breaker fed by them),
+  not in the wrapper. The text fixtures (`text-wrap` at 140px,
+  `text-spacing` at 600px) assert agreement where the engines
+  agree, within the suite's 0.75px. `overflow-wrap`/`word-break`
+  are unsupported — see `docs/deferred.md`.
+
+
+## M3.1 — reviewer follow-ups (2026-12-13)
+
+- **Bounded shaping cache (item 1).** The `HashMap` became
+  `lru::LruCache` capped at 512 entries (`DEFAULT_SHAPE_CACHE_CAPACITY`,
+  `TextEngine::with_capacity` for tests). Width stays in the key
+  (wrapping depends on it) so a drag-resize churns entries, but the
+  cap bounds it; a miss just reshapes. Test `shaping_cache_stays_bounded`
+  shapes 200 widths against a cap-16 engine and proves eviction.
+- **Per-instance counters (item 2).** `shaping_runs` moved from the
+  process-global static in `rs-render::instrumentation` onto
+  `TextEngine` (`engine.shaping_runs()`); the static test-serialization
+  mutexes are gone and text tests run in parallel. The other three
+  globals (frames/rebuilds/layout passes) still await the M5 app
+  context — the shaping counter was the one with live tests.
+- **Pixel harness (item 4).** `rs-render::headless` renders a scene
+  offscreen (`Rgba8UnormSrgb`, normal adapter then `force_fallback_adapter`),
+  reads it back, and asserts probe points with tolerances (fill/border/
+  clear colors, glyph ink, 2x physical size). It immediately caught a
+  real M1 bug: the fragment shader's border/fill mix was inverted
+  (interior drew the border color, the band drew the fill). Fixed in
+  `pipeline.rs` with a comment.
+- **Line-break diagnosis (item 3):** see the M3 paragraph above —
+  greedy simulation from cosmic's own advances reproduces cosmic
+  exactly, so the cause is advance measurement, not the breaker.
+
+## M4 — CSS hot reload (2026-12-13)
+
+- **Watch the directory, not the file.** Editors that save via
+  write-temp-then-rename replace the inode; a single-file watcher
+  stops firing after the first such save. `rs-dev` watches the
+  stylesheet's parent directory (non-recursive) and filters events
+  by path. Events are debounced ~30 ms so a burst of editor writes
+  (create+write+chmod+rename) coalesces into one reload. A sibling
+  file edited in the same directory never delivers a reload — the
+  path filter is tested.
+- **Half-written reads are transient.** `read_css_with_retry`
+  retries once after 8 ms when a read fails or returns empty
+  mid-save; an empty file after the retry is handed to the parser
+  (which yields zero rules + warnings, handled as an error-level
+  reload — see below) rather than crashing.
+- **Wake the loop, never poll.** The watcher thread owns no event
+  loop: it sends `ReloadEvent`s over an `mpsc` channel and invokes
+  a wake callback. The platform installs an `EventLoopProxy` into
+  a `WakeSlot` (`OnceLock`) before setup runs, so the watcher gets
+  a `Send` closure with no locks held at wake time. winit delivers
+  it as a user event; the handler drains the channel, restyles,
+  and calls `request_redraw()`. `ControlFlow::Wait` is untouched —
+  idle CPU over 3 s measured 0 ticks in the live smoke.
+- **Restyle by diff, per category.** `rs-layout::restyle`
+  recomputes computed styles, compares old vs new field-by-field
+  per node, and marks only the matching dirty category:
+  Layout = display/flex/grid geometry, sizes, margins/padding/
+  border-width/inset, flex-grow/shrink/basis, font properties
+  (they change text metrics); Paint = background, color, border
+  color/radius, box-shadow; Composite = opacity, transform,
+  scale/translate/rotate, transition. A custom-property-only
+  change marks nothing (no visible effect until consumed).
+  Counters are per-instance (`RestyleStats`): cumulative restyles
+  plus per-edit changed/layout/paint/composite node counts.
+  A color edit provably runs ZERO layout passes (asserted in
+  `hot_reload.rs` against both the stats and the global
+  layout-pass counter; serialized only for the latter — the
+  remaining globals move to app context at M5).
+- **Interaction state survives by construction.** The swap touches
+  only the styles map; arena nodes (hover/focus/active flags) are
+  never rewritten, and `compute_styles` re-reads them during
+  matching, so `:hover`/`:focus` rules re-apply against the new
+  stylesheet. Unit-tested with hovered+focused set before reload.
+- **Two error levels, classified at the source.** The first
+  implementation checked warning MESSAGES for a parse-failure
+  substring — and the live smoke proved that dead: with
+  lightningcss `error_recovery`, garbage parses "successfully"
+  with recovery warnings and zero rules, so the degraded parse
+  was applied and 11 nodes restyled. Fixed properly: `CssWarning`
+  now carries `CssLevel` — `Error` for lightningcss ParserErrors
+  (invalid selector/declaration, unexpected token, end of input)
+  and total parse failure, `Warning` for unknown properties.
+  Warnings are logged `file:line:col` and the recovered rules
+  still apply; any Error keeps the last good stylesheet and sets
+  the overlay state. The overlay (`rs-dev::overlay`) is drawn on
+  top of the scene by the M3 text engine — white bold text with
+  message, file, line, column and the offending source line over
+  a dark-red bar — and clears itself on the next good parse.
+- **Feature gate.** `notify` and the overlay live behind
+  `hot-reload` in `rs-dev` (`dep:notify`, optional). The `rs`
+  crate's feature is `["rs-dev/hot-reload", …]` — the first
+  version omitted `/hot-reload` on the rs-dev side, silently
+  shipping a hot build with no watcher; `cargo tree` caught it.
+  Verified: `cargo tree -p rs` and `-p rs --release` contain no
+  notify; with the feature, `notify v9.0.0` appears. The examples
+  package enables the feature for the `rs-hot` demo only.
+- **Latency.** Headless tests assert read+parse+diff+(layout if
+  needed)+paint < 50 ms for the demo scene. Live demo logs:
+  color edit 642 µs (`layout=0 paint=1`), padding edit ~8 ms
+  (layout pass included) — well under the 100 ms target including
+  a frame. One wart (accepted at M4): the wake handler restyles
+  with a throwaway `TextEngine` because the renderer's engine is
+  only reachable inside draw; cache keys are identical so the
+  scene shapes hit on the real engine. M5's app-owned engine
+  removes this.
+- **Demo.** `cargo run --example rs-hot [path.css]` loads a real
+  stylesheet from disk (default `examples/hot.css`); editing
+  color/padding/font live-updates the window; breaking the syntax
+  shows the overlay and keeps the last good look.

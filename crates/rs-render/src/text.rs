@@ -12,12 +12,16 @@
 //! changing this API.
 //!
 //! Shaping results are cached per `(text, font size, weight,
-//! line-height, letter-spacing, align, available width)` key and the
-//! `instrumentation::shaping_runs` counter increments only on a cache
-//! miss, so tests can prove an unchanged text node is not reshaped.
-//! Invalidation is narrow by construction: the key *is* the set of
-//! things that can change a shape. Width changes (resize reflow)
-//! reshape; identical re-measure does not.
+//! line-height, letter-spacing, align, available width)` key in a
+//! **bounded LRU** (default 512 entries \u2014 a live drag-resize mints a
+//! near-per-pixel-width entry, and nothing may grow without bound).
+//! The per-engine `shaping_runs` counter (M3.1: moved off the
+//! process-global instrumentation statics so tests are parallel-safe
+//! and each app instance has its own numbers) increments only on a
+//! cache miss, so tests can prove an unchanged text node is not
+//! reshaped. Invalidation is narrow by construction: the key *is* the
+//! set of things that can change a shape. Width changes (resize
+//! reflow) reshape; identical re-measure does not.
 //!
 //! Rasterization also goes through cosmic-text's public API
 //! (`CacheKey` + `SwashCache::get_image`). Glyphs are rasterized at
@@ -27,7 +31,7 @@
 //! (one channel, alpha coverage); per-glyph tint comes from the
 //! vertex color, so one atlas entry serves every text color.
 
-use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use cosmic_text::{
     Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
@@ -129,16 +133,30 @@ struct ShapeKey {
     width_bits: u32,
 }
 
+/// Default shaping-cache bound (entries). A few hundred covers every
+/// live text node in a UI many times over; the bound exists so a
+/// resize drag cannot mint unbounded per-pixel-width entries.
+pub const DEFAULT_SHAPE_CACHE_CAPACITY: usize = 512;
+
 /// Shaping + rasterization engine. Owns the `FontSystem` (created
 /// once; cosmic-text docs warn it is expensive) and the shape cache.
 pub struct TextEngine {
     font_system: FontSystem,
-    cache: HashMap<ShapeKey, ShapedText>,
+    cache: lru::LruCache<ShapeKey, ShapedText>,
+    /// Per-instance shaping counter (M3.1): cache misses only.
+    shaping_runs: u64,
 }
 
 impl TextEngine {
-    /// Engine with only the bundled Inter faces (no system fonts).
+    /// Engine with only the bundled Inter faces (no system fonts)
+    /// and the default shaping-cache bound.
     pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_SHAPE_CACHE_CAPACITY)
+    }
+
+    /// Engine with an explicit shaping-cache bound (0 = unbounded,
+    /// diagnostics only; production uses the bounded default).
+    pub fn with_capacity(capacity: usize) -> Self {
         // NOTE: FontSystem::new_with_fonts also calls load_system_fonts()
         // in cosmic-text 0.19, which would make shaping machine-dependent.
         // Build the database from ONLY the bundled Inter faces instead.
@@ -147,10 +165,22 @@ impl TextEngine {
             db.load_font_data(bytes.to_vec());
         }
         let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let cache = match NonZeroUsize::new(capacity.max(1)) {
+            Some(cap) => lru::LruCache::new(cap),
+            None => lru::LruCache::new(NonZeroUsize::MIN),
+        };
         Self {
             font_system,
-            cache: HashMap::new(),
+            cache,
+            shaping_runs: 0,
         }
+    }
+
+    /// Shaping runs performed by *this* engine (cache misses only).
+    /// Per-instance (M3.1): tests need no serialization mutex, and M5
+    /// can assert "this app reshaped nothing" directly.
+    pub fn shaping_runs(&self) -> u64 {
+        self.shaping_runs
     }
 
     /// Number of cached shapes (diagnostics/tests).
@@ -160,7 +190,7 @@ impl TextEngine {
 
     /// Shape `text` at `style`, wrapping to `available_width`
     /// (`f32::INFINITY` = no wrap). Cache hits return a clone without
-    /// incrementing `instrumentation::shaping_runs`.
+    /// incrementing this engine's `shaping_runs`.
     pub fn shape(
         &mut self,
         text: &str,
@@ -185,9 +215,9 @@ impl TextEngine {
         if let Some(hit) = self.cache.get(&key) {
             return hit.clone();
         }
-        crate::instrumentation::inc_shaping();
+        self.shaping_runs += 1;
         let shaped = self.shape_uncached(text, style, align, available_width);
-        self.cache.insert(key, shaped.clone());
+        self.cache.put(key, shaped.clone());
         shaped
     }
 
@@ -321,15 +351,9 @@ impl RasterizedGlyph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // shaping_runs is process-global; tests that assert on its VALUE
-    // must not run concurrently with other shaping tests.
-    static SHAPING_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn bundled_font_shapes_and_measures() {
-        let _serial = SHAPING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut e = TextEngine::new();
         let s = e.shape(
             "Hello",
@@ -349,25 +373,61 @@ mod tests {
 
     #[test]
     fn unchanged_text_is_not_reshaped() {
-        let _serial = SHAPING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Per-instance counter (M3.1): no serialization mutex needed,
+        // and each engine's numbers are independent.
         let mut e = TextEngine::new();
-        let before = crate::instrumentation::shaping_runs();
+        assert_eq!(e.shaping_runs(), 0);
         let a = e.shape("cache me", TextStyle::default(), TextAlign::Start, 200.0);
         let b = e.shape("cache me", TextStyle::default(), TextAlign::Start, 200.0);
         assert_eq!(a, b);
-        assert_eq!(
-            crate::instrumentation::shaping_runs() - before,
-            1,
-            "second shape of identical text/width must be a cache hit"
-        );
+        assert_eq!(e.shaping_runs(), 1, "second shape must be a cache hit");
         // A different available width is a different key: one more run.
         let _ = e.shape("cache me", TextStyle::default(), TextAlign::Start, 100.0);
-        assert_eq!(crate::instrumentation::shaping_runs() - before, 2);
+        assert_eq!(e.shaping_runs(), 2);
+        let other = TextEngine::new();
+        assert_eq!(other.shaping_runs(), 0, "counters are per-instance");
+    }
+
+    #[test]
+    fn shaping_cache_stays_bounded() {
+        // M3.1 item 1: a drag-resize mints a new width key per pixel;
+        // the cache must never exceed its bound, and the most recent
+        // entries must survive (LRU, not FIFO).
+        let mut e = TextEngine::with_capacity(16);
+        for w in 0..200 {
+            let _ = e.shape(
+                "bounded cache probe",
+                TextStyle::default(),
+                TextAlign::Start,
+                100.0 + w as f32,
+            );
+            assert!(
+                e.cache_len() <= 16,
+                "cache grew past its bound at width {w}: {}",
+                e.cache_len()
+            );
+        }
+        assert_eq!(e.shaping_runs(), 200);
+        // Most recent width is still cached \u2014 no reshape.
+        let _ = e.shape(
+            "bounded cache probe",
+            TextStyle::default(),
+            TextAlign::Start,
+            299.0,
+        );
+        assert_eq!(e.shaping_runs(), 200, "LRU must retain the newest entry");
+        // The oldest width was evicted \u2014 reshaping it costs a run.
+        let _ = e.shape(
+            "bounded cache probe",
+            TextStyle::default(),
+            TextAlign::Start,
+            100.0,
+        );
+        assert_eq!(e.shaping_runs(), 201);
     }
 
     #[test]
     fn wrapping_increases_lines_and_height() {
-        let _serial = SHAPING_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut e = TextEngine::new();
         let text = "the quick brown fox jumps over the lazy dog";
         let wide = e.shape(text, TextStyle::default(), TextAlign::Start, 600.0);

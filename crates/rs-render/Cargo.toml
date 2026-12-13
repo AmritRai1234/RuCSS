@@ -19,3 +19,6 @@ cosmic-text.workspace = true
 # No direct fontdb dep: cosmic-text 0.19 re-exports its fontdb 0.23
 # (`cosmic_text::fontdb`); a second fontdb version would make ID/Source
 # types mismatch CacheKey. PlacedGlyph carries that ID verbatim.
+
+# M3.1: bounded LRU shaping cache (drag-resize mints per-width keys).
+lru.workspace = true

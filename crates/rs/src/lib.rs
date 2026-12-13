@@ -49,6 +49,26 @@ pub fn run_with_scene<C: component::Component>(component: C, scene_fn: rs_platfo
     rs_platform::run_with_scene(Named(inner), scene_fn);
 }
 
+/// [`run_with_scene`] plus the M4 hot-reload wake seam: `setup` runs
+/// before the loop starts (store a proxy-send closure from the
+/// [`rs_platform::WakeSlot`] into your watcher thread there) and
+/// `on_wake` runs on the loop thread per wake (drain watcher queues,
+/// restyle by diff, then call the supplied `request_redraw`). No
+/// polling: the loop blocks in `ControlFlow::Wait` between wakes.
+pub fn run_with_scene_wake<C: component::Component>(
+    component: C,
+    scene_fn: rs_platform::SceneFn,
+    setup: Option<rs_platform::WakeSetup>,
+    on_wake: Option<rs_platform::WakeHandler>,
+) {
+    struct Named<C>(C);
+    impl<C: component::Component> rs_platform::ComponentName for Named<C> {
+        const NAME: &'static str = C::NAME;
+    }
+    let Named(inner) = Named(component);
+    rs_platform::run_with_scene_wake(Named(inner), scene_fn, setup, on_wake);
+}
+
 pub fn run<C: component::Component>(component: C) {
     // Bridge to rs-platform without a cycle (rs-platform must not depend
     // on rs): wrap the user's component in a local newtype that carries
@@ -62,6 +82,11 @@ pub fn run<C: component::Component>(component: C) {
 }
 
 // Sub-crate re-exports (spec §4 layout: the public crate re-exports).
+/// Dev runtime (hot reload watcher + error overlay). Present only
+/// under the `hot-reload` feature (M4): release builds never link
+/// `rs-dev` or its `notify` dependency.
+#[cfg(feature = "hot-reload")]
+pub use rs_dev as dev;
 pub use rs_layout as layout;
 pub use rs_platform as platform;
 pub use rs_reactive as reactive;

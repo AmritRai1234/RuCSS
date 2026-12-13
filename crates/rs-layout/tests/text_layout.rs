@@ -1,25 +1,20 @@
 //! M3 numeric text tests: wrapping at several widths, resize
-//! reflow, narrow invalidation (the `shaping_runs` counter must not
-//! move for unchanged text), and the CSS font properties
+//! reflow, narrow invalidation (the per-engine `shaping_runs`
+//! counter must not move for unchanged text \u2014 M3.1: counters are
+//! per-instance, so these tests run in parallel with no mutex), and
+//! the CSS font properties
 //! (font-size/weight, line-height, letter-spacing, text-align,
 //! color+inheritance) — all through the real cascade → Taffy measure
 //! → paint path with the bundled Inter.
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 use rs_layout::{
     LayoutTextEngine, NodeArena, NodeId, NodeKind, compute_layout, compute_styles, paint_snapshot,
 };
-use rs_render::instrumentation::shaping_runs;
 use rs_style::parse::parse_stylesheet;
 
-// shaping_runs is process-global; serialize every test in this
-// binary that shapes text so deltas are honest.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
+// M3.1: `TextEngine::shaping_runs()` is per-instance \u2014 each test
+// creates its own engine and reads its own counter. No serialization.
 
 const SENTENCE: &str = "the quick brown fox jumps over the lazy dog";
 
@@ -45,7 +40,6 @@ fn block_with_text(
 
 #[test]
 fn wrapping_line_counts_and_heights_at_several_widths() {
-    let _s = serial();
     // One line at 600px, two at 200px, more at 120px. line-height
     // 19.2px (= 1.2 * 16px) so height = lines * 19.2 exactly.
     for (width, expect_lines) in [(600.0, 1usize), (200.0, 2), (120.0, 4)] {
@@ -73,24 +67,23 @@ fn wrapping_line_counts_and_heights_at_several_widths() {
 
 #[test]
 fn resize_reflow_reshapes_only_at_new_width() {
-    let _s = serial();
     let (a, styles, _root, label) = block_with_text(
         ".case{font-size:16px;line-height:19.2px;color:#ffffff}",
         SENTENCE,
     );
     let mut engine = LayoutTextEngine::new();
     let wide = compute_layout(&a, &styles, &mut engine, (600.0, 600.0));
-    let after_wide = shaping_runs();
+    let after_wide = engine.shaping_runs();
     // Identical re-layout: cache hits only, counter must not move.
     let _again = compute_layout(&a, &styles, &mut engine, (600.0, 600.0));
     assert_eq!(
-        shaping_runs(),
+        engine.shaping_runs(),
         after_wide,
         "unchanged text must not reshape"
     );
     // Resize: new constraint, new shape, taller block.
     let narrow = compute_layout(&a, &styles, &mut engine, (120.0, 600.0));
-    assert!(shaping_runs() > after_wide, "new width must reshape");
+    assert!(engine.shaping_runs() > after_wide, "new width must reshape");
     assert!(
         narrow.rects[&label].height > wide.rects[&label].height,
         "reflow grows height: {} vs {}",
@@ -98,14 +91,13 @@ fn resize_reflow_reshapes_only_at_new_width() {
         wide.rects[&label].height
     );
     // And the new width is now cached too.
-    let after_narrow = shaping_runs();
+    let after_narrow = engine.shaping_runs();
     let _n2 = compute_layout(&a, &styles, &mut engine, (120.0, 600.0));
-    assert_eq!(shaping_runs(), after_narrow);
+    assert_eq!(engine.shaping_runs(), after_narrow);
 }
 
 #[test]
 fn font_weight_and_letter_spacing_widen_text() {
-    let _s = serial();
     let mut a = NodeArena::new();
     let root = a.create(NodeKind::element("div").with_classes(&["row"]), None);
     let plain = a.create(
@@ -141,7 +133,6 @@ fn font_weight_and_letter_spacing_widen_text() {
 
 #[test]
 fn line_height_multiplier_scales_block_height() {
-    let _s = serial();
     for (mult, expect_h) in [(1.0f32, 16.0f32), (2.0, 32.0)] {
         let (a, styles, _root, label) = block_with_text(
             &format!(".case{{font-size:16px;line-height:{mult};color:#ffffff}}"),
@@ -159,7 +150,6 @@ fn line_height_multiplier_scales_block_height() {
 
 #[test]
 fn text_align_offsets_first_glyph_and_color_inherits() {
-    let _s = serial();
     let first_x = |align: &str| -> (f32, [f32; 4]) {
         let (a, styles, _root, _label) = block_with_text(
             &format!(".case{{width:300px;text-align:{align};color:#ff0044}}"),

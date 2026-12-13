@@ -7,3 +7,17 @@ description = "RuSS dev tools: hot-reload file watcher (spec §11). Dev builds o
 
 [lints]
 workspace = true
+
+[features]
+# Feature gate (M4 review instruction): the watcher, poll fallback and
+# error-overlay support exist only here. A release build of rs-rs must
+# not pull in notify at all (verified with `cargo tree`).
+hot-reload = ["dep:notify"]
+
+[dependencies]
+notify = { workspace = true, optional = true }
+# Overlay paints with the renderer text engine and parses errors from
+# rs-style warnings. Available without the feature (types only used
+# under hot-reload); these crates never depend back on rs-dev.
+rs-render = { workspace = true }
+rs-style = { workspace = true }
