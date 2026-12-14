@@ -1,0 +1,220 @@
+//! M8.3: the `rs-todo` example component driven headlessly —
+//! type in the field, press Add, toggle a row done, delete a
+//! row. Compiling `examples/rs_todo.rs` only proves it parses;
+//! this proves the macro-built UI behaves (two-way `value`,
+//! add handler, keyed `for` rows with per-row signals, `if`
+//! empty-state).
+
+use rs::prelude::*;
+use rs::runtime::input::{InputEvent, MouseButton};
+use rs::runtime::node::{NodeId, NodeKind};
+use rs::runtime::pipeline::Pipeline;
+use rs::style::parse::parse_stylesheet;
+
+#[derive(Clone, PartialEq)]
+pub struct Todo {
+    pub id: i32,
+    pub title: String,
+    pub done: Signal<bool>,
+}
+
+// Mirror of examples/rs_todo.rs's TodoApp (same component text).
+component! {
+    TodoApp
+    state draft = String::new();
+    state todos: Vec<Todo> = Vec::new();
+    state next_id = 1;
+    view {
+        box.card {
+            box.title { text { "RuSS Todos" } }
+            box.row {
+                input.field value(draft) placeholder("What needs doing?") {}
+                button.add on_click(|| {
+                    let t = draft.get();
+                    if !t.trim().is_empty() {
+                        let mut list = todos.get();
+                        list.push(Todo {
+                            id: next_id.get(),
+                            title: t.trim().to_string(),
+                            done: Signal::new(false),
+                        });
+                        next_id.set(next_id.get() + 1);
+                        todos.set(list);
+                        draft.set(String::new());
+                    }
+                }) { "Add" }
+            }
+            if todos.get().is_empty() {
+                box.empty { text { "Nothing here yet — add your first todo." } }
+            } else {
+                for todo in todos key todo.id {
+                    box.item.done(todo.done.get()) {
+                        button.check on_click(|| {
+                            todo.done.set(!todo.done.get());
+                        }) { text { if todo.done.get() { "☑" } else { "☐" } } }
+                        text { todo.title.clone() }
+                        button.del on_click(|| {
+                            let mut list = todos.get();
+                            list.retain(|t| t.id != todo.id);
+                            todos.set(list);
+                        }) { "×" }
+                    }
+                }
+            }
+            text { draft }
+        }
+    }
+    style {
+        .card { display: flex; flex-direction: column; gap: 12px; padding: 20px;
+                width: 420px; background: #14151f; color: #e5e7eb; }
+        .title { font-size: 22px; color: #ffffff; }
+        .row { display: flex; flex-direction: row; gap: 8px; }
+        .field { background: #1e1f2e; color: #ffffff; padding: 8px;
+                 cursor: text; border-color: #2e2f45; border-width: 1px; }
+        .add { background: #4f46e5; color: #ffffff; padding: 8px 14px;
+               cursor: pointer; }
+        .empty { color: #8b8fa3; font-size: 13px; padding: 8px; }
+        .item { display: flex; flex-direction: row; gap: 8px; padding: 8px;
+                background: #1e1f2e; }
+        .item.done { color: #71717a; }
+        .check { background: transparent; color: #a5b4fc; padding: 2px 8px;
+                 cursor: pointer; }
+        .del { background: transparent; color: #f87171; padding: 2px 8px;
+               cursor: pointer; }
+    }
+}
+
+fn empty_pipe() -> Pipeline {
+    let (rules, w, _kf) = parse_stylesheet("", "empty.css");
+    assert!(w.is_empty(), "{w:?}");
+    Pipeline::new(rs::runtime::node::NodeArena::new(), rules)
+}
+
+fn children_of(pipe: &Pipeline, id: NodeId) -> Vec<NodeId> {
+    pipe.arena_ref()
+        .get(id)
+        .map(|n| n.children.clone())
+        .unwrap_or_default()
+}
+
+fn text_of(pipe: &Pipeline, id: NodeId) -> String {
+    match &pipe.arena_ref().get(id).map(|n| n.kind.clone()) {
+        Some(NodeKind::Text(t)) => t.clone(),
+        _ => panic!("node {id:?} is not text"),
+    }
+}
+
+fn all_text(pipe: &Pipeline, id: NodeId, out: &mut Vec<String>) {
+    let arena = pipe.arena_ref();
+    let node = arena.get(id).expect("node");
+    if let NodeKind::Text(t) = &node.kind {
+        out.push(t.clone());
+    }
+    let kids = node.children.clone();
+    drop(arena);
+    for k in kids {
+        all_text(pipe, k, out);
+    }
+}
+
+fn click_at(pipe: &mut Pipeline, id: NodeId) {
+    let (x, y, w, h) = pipe.rect_of(id);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    pipe.dispatch(InputEvent::PointerPress {
+        x: cx,
+        y: cy,
+        button: MouseButton::Left,
+    });
+    pipe.dispatch(InputEvent::PointerRelease {
+        x: cx,
+        y: cy,
+        button: MouseButton::Left,
+    });
+}
+
+fn focus_at(pipe: &mut Pipeline, id: NodeId) {
+    click_at(pipe, id);
+}
+
+#[test]
+fn todo_app_end_to_end_headless() {
+    let _guard = rs::reactive::install_runtime();
+    rs::reactive::set_defer_flush(false);
+    let mut pipe = empty_pipe();
+    let mounted = {
+        let mut ctx = pipe.mount_ctx(Default::default());
+        TodoApp::mount(&mut ctx, None)
+    };
+    let root = mounted.root.expect("root");
+    pipe.frame((500.0, 400.0));
+
+    // card children: [title, row(input, add), empty-branch, draft-echo]
+    let card_kids = children_of(&pipe, root);
+    assert_eq!(
+        card_kids.len(),
+        4,
+        "title/row/if-branch/draft: {card_kids:?}"
+    );
+    let row_kids = children_of(&pipe, card_kids[1]);
+    let (input_id, add_id) = (row_kids[0], row_kids[1]);
+
+    // Empty state visible initially.
+    let mut texts = Vec::new();
+    all_text(&pipe, root, &mut texts);
+    assert!(
+        texts.iter().any(|t| t.contains("Nothing here yet")),
+        "empty state: {texts:?}"
+    );
+
+    // Type "buy milk" into the field (two-way value(draft) syncs
+    // field -> signal; the echo text at the bottom shows it).
+    focus_at(&mut pipe, input_id);
+    pipe.dispatch(InputEvent::TextInput("buy milk".into()));
+    pipe.frame((500.0, 400.0));
+    assert_eq!(text_of(&pipe, card_kids[3]), "buy milk", "draft echo");
+
+    // Press Add: row appears, draft clears, empty state goes away.
+    click_at(&mut pipe, add_id);
+    pipe.frame((500.0, 400.0));
+    assert_eq!(text_of(&pipe, card_kids[3]), "", "draft cleared after add");
+    let mut texts = Vec::new();
+    all_text(&pipe, root, &mut texts);
+    assert!(texts.iter().any(|t| t == "buy milk"), "row text: {texts:?}");
+    assert!(
+        !texts.iter().any(|t| t.contains("Nothing here yet")),
+        "empty state gone: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "☐"), "unchecked box: {texts:?}");
+
+    // Toggle done via the row's check button.
+    let after_add = children_of(&pipe, root);
+    // The for fragment's row mounts as a direct card child;
+    // find it by its title text.
+    let item = after_add
+        .iter()
+        .copied()
+        .find(|k| {
+            let mut t = Vec::new();
+            all_text(&pipe, *k, &mut t);
+            t.iter().any(|x| x == "buy milk")
+        })
+        .expect("todo row mounted");
+    let item_kids = children_of(&pipe, item);
+    assert_eq!(item_kids.len(), 3, "check/title/del: {item_kids:?}");
+    click_at(&mut pipe, item_kids[0]);
+    pipe.frame((500.0, 400.0));
+    let mut texts = Vec::new();
+    all_text(&pipe, root, &mut texts);
+    assert!(texts.iter().any(|t| t == "☑"), "checked box: {texts:?}");
+
+    // Delete via ×: row gone, empty state back.
+    click_at(&mut pipe, item_kids[2]);
+    pipe.frame((500.0, 400.0));
+    let mut texts = Vec::new();
+    all_text(&pipe, root, &mut texts);
+    assert!(
+        texts.iter().any(|t| t.contains("Nothing here yet")),
+        "empty state back after delete: {texts:?}"
+    );
+    drop(mounted);
+}

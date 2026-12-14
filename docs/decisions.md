@@ -1896,3 +1896,21 @@ prune), `clone_on_copy` removals in tests/examples (incl. the
 false-clone on `item.title`, a `Signal<String>` handle copy),
 `type_complexity` allow on `MountCtx::from_pipeline`, and the
 `rs_stable` cfg registered unconditionally in `rs-macro/build.rs`.
+
+**M8.3 first UI — `rs-todo` + events shadow-wrap fix.** The
+planned `rs-todo` example now exists as a pure-`component!` app
+(`value(draft)`, add handler, keyed `for todo in todos key todo.id`
+rows with per-row `Signal<bool>` done toggles, `if` empty-state)
+mounted via `mount_component` + `Session` + `run_interactive` —
+the launch path is: build an empty `Pipeline`, `mount_ctx`, call
+the generated `Name::mount(ctx, None)`, hand the pipeline to
+`Session::new`. Building it exposed an M8.2 macro bug: event
+holes were the only hole kind not shadow-wrapped, so a handler's
+`move` closure consumed a non-Copy `for` row item and later holes
+in the same element failed E0382. Fixed by wrapping event pushes
+like every other hole kind. Behavior is pinned headlessly in
+`crates/rs/tests/todo_app.rs` (type → Add → toggle ☑ → delete × →
+empty state returns). Note: `for` rows mount as direct children
+of the surrounding element (the fragment contributes no wrapper
+node beyond row roots) — tests must find rows by content, not by
+fixed child index.
