@@ -1755,3 +1755,144 @@ runtime borrow and must not re-enter the runtime). Same for
 `Memo::with` after settling. Tests:
 `signal_with_borrows_tracks_and_sees_updates`,
 `memo_with_borrows_and_tracks`.
+
+---
+
+## M8.2 completion — the real `component!` parser (macro rewrite)
+
+Spike followed by full replacement (grep confirms no `count`→`Count`
+name-from-first-state derivation remains; D1 mandatory first-token
+name is the only path, and no test relies on the hack — the spike's
+Section-3 text without a name now fails trybuild case 03).
+
+**Grammar as-built.** `component! { Name <blocks any order> }`,
+`view` required, `props`/`state`/`memo`/`fn`/`style` optional.
+`state name[: T] = init;` / `memo name[: T] = expr;` (annotation
+emits `Signal<T>`/`Memo<T>` — bare `T` was wrong, fixed when the
+typed-`Vec` for-test failed inference). Component use props use
+the documented colon form first — `Card(title: "Hi", count: sig)`
+(decisions §4) — with the tail `name(expr)` spelling retained as
+an alternative; giving props both ways is a macro error.
+`#id` static only; dynamic `id(expr)` rejected (trybuild 06).
+Events: `on_*` closures only, both `||` and `|ev|` params
+(covered by macro_counter tests), non-closure is a macro error
+(trybuild 05). `keyup` rejected — builder `mount_element` has no
+keyup arm and would panic; macro must reject, and does.
+
+**`.get()` sugar rule (reviewer item 3).** A bare ident naming a
+declared `state`/`memo`/data-prop gets `.get()` automatically in
+text/attr/class/cond/if holes; every other expression is used
+exactly as written, so the user writes `count.get() * 2`.
+Trybuild 08 pins the confusing `count * 2` error
+(`E0369: cannot multiply Signal<{integer}> by {integer}`).
+Non-closure handlers and unknown tags/blocks get real `syn::Error`
+spans. 11 trybuild cases run on stable only, gated by the
+`rs_stable` cfg emitted from `rs-macro/build.rs` (channel wording
+differs; nightly skips instead of blessing wrong wording).
+
+**Capture discipline.** Same-name shadows (`let count = count.clone();`),
+never renaming — renaming breaks inline format args
+(`format!("{count}")`, D5 corrected). Handler bodies are inlined
+with `let mut name = name.clone();` rebinds for declared names and
+the user's param ident verbatim; non-block bodies discard the tail
+(`let _ = #body;`) so `|_ev| n.set(41)` returns `()` correctly.
+Prop conversions emit shadow lets inline at creator-mount scope
+(wrapping in a `{ }` block scoped the lets away from the factory
+`move` closure — E0425, fixed): data-prop general expr →
+`Memo::new`, literal → `Signal::new`, bare `Signal`/`Memo` →
+`Memo::const_from_signal` (lazy), callback props as-is.
+
+**`Memo::const_from_signal` (rs-reactive).** `Memo::new` evaluates
+eagerly in `build()` (run_memo_free at construction), which
+contradicts the D8 amendment's "must not evaluate eagerly" claim —
+that claim was wrong and is corrected here. `const_from_signal`
+allocates a Dirty memo with an erased signal read, so creation
+costs zero memo runs (D8 passthrough test measures delta 0 at
+creation); first `get()` settles once. Test
+`memo_const_from_signal_is_lazy_and_tracks`.
+
+**Holes.** `if`/children holes push at creator mount with shared
+counters (branch factories re-read `if_conds[id]` untracked);
+`for` rows get a fresh per-row `HoleSet` (item capture varies per
+row) and the row closure is passed inline to
+`mount_for_keyed`/`mount_for_indexed` — a let-bound row closure
+breaks generic inference (E0282, fixed). Clone via
+`Clone::clone(&item)` avoids slice-`get` ambiguity on `&T`.
+
+**`value(draft)`.** A bare state/data-prop ident pushes the
+`Signal<String>` *handle* into `HoleSet.values` (builder reads it
+via `register_field`), not `draft.get()` — sugar must not apply
+here. Other expressions are wrapped `Signal::new(expr)` (evaluated
+once at mount). Covered by `macro_value_two_way_binding_smoke`.
+
+**Parser bug found+fixed (M8.2 attr-after-value).**
+`input value(draft) placeholder("type") {}` failed with
+`unexpected token, expected )` on the string. Root cause:
+`push_attr` validated a `LitStr` on a fork but never consumed it
+from the real buffer, so the next tail iteration re-saw the
+string literal. Any static attr (`title("x")`) failed the same
+way; hole attrs (`title(draft)`) worked. Fix consumes on the real
+buffer when the fork probe says literal. Regression pinned in
+`macro_value_two_way_binding_smoke` (placeholder attr asserted
+present on the input node).
+
+**Span/scope.** Associated consts `Name::__RS_LINE_MAPPED` /
+`Name::__RS_SCOPE` (not free consts — E0428 with two components
+in one module). Scope-id FNV-1a64 copied byte-for-byte from
+`rs-style::parse::scope_id_for`; parity unit test pins the literal
+`rs-counter-74485904ec5c5618` for path `examples/rs_window.rs`
+(the path as rustc reports it for examples) plus backslash→slash
+normalization equality. Expansion snapshots (`insta`) normalize
+scope hashes to `rs-<name>-<HASH>` and the workspace path to
+`$WORKSPACE`; `INSTA_UPDATE=never` is invalid in insta 1.49 —
+CI-equivalent no-write mode is `INSTA_UPDATE=no`.
+
+**Click-frame extra reshape.** Synthetic-click frames reshape the
+button label once on the press-restyle measure (shape_delta=2 on
+the click frame) — pre-existing pipeline behavior: the hand-built
+M5 fixture asserts shaping==1 only on the direct signal path, and
+the macro parity test does the same (exact M5 on signal path via a
+props-driven `Signal` prop; click path asserts 1 write + 1 effect
+exactly and text smoke). Not a macro regression; builder path is
+identical for hand- and macro-built trees.
+
+**Frames for examples.** All 7 spike examples (`rs_card`, `rs_form`,
+`rs_hot`, `rs_layout`, `rs_motion`, `rs_text`, `rs_window`) updated
+to the D1 name-first form; `rs_form`'s `Count` renamed `Counter`.
+They still hand-build their trees (port to macro views is M8.3).
+
+**Compile time.** A generated 221-line component (105 view rows +
+105 style rules, one rule per line) builds in ~1.07 s real
+(`time cargo build -p rs --example big200`, warm incremental
+after touch; the macro expansion is a small fraction of total —
+no tight assert, recorded measurement only). The scratch example
+was deleted after measuring; it must not ship.
+
+**Hot-reload `strings` check (M8.2).** Default-config release
+binary of `rs-window` contains no `examples/rs_window.rs` path
+string (grep over the binary is empty; remaining `.rs` paths are
+registry crates from `panic` locations). With `rs/hot-reload`,
+`cargo expand` shows `dev: Some(DevMeta { file: "examples/rs_window.rs", … })`;
+the string is not in the stripped binary because the examples only
+borrow the component's `NAME` and the template static is
+dead-code eliminated — acceptable: the metadata exists whenever a
+template is actually mounted, and never ships in default builds.
+`cargo tree -p rs` (default) contains no `notify`; with
+`rs/hot-reload` it does (`notify v9.0.0` via `rs-dev`).
+
+**Hot-config `Template` literals.** Adding the cfg'd `dev` field
+(29adc13) broke every hand-written `Template { … }` literal under
+`--features …/hot-reload`. Fixed in the M8.1 test file with
+`#[cfg(feature = "hot-reload")] dev: None,` at all 11 sites — this
+is the standing pattern for hand-built templates.
+
+**Clippy sweep.** Nightly clippy (local default) is stricter than
+the stable toolchain CI pins; the clean HEAD tree already carried
+58 nightly warnings (`clone_on_copy` on the now-Copy signals,
+collapsible `if`s). Brought the whole workspace to `-D warnings`
+clean on nightly in both configurations rather than reporting
+around it: collapsible ifs in `rs-render::text` (the O(1) replay
+prune), `clone_on_copy` removals in tests/examples (incl. the
+false-clone on `item.title`, a `Signal<String>` handle copy),
+`type_complexity` allow on `MountCtx::from_pipeline`, and the
+`rs_stable` cfg registered unconditionally in `rs-macro/build.rs`.
