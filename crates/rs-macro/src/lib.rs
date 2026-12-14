@@ -1325,7 +1325,11 @@ impl<'g> Walker<'g> {
             let rc = self.handler_rc(expr)?;
             let kn = lit_str(kind, ename.span());
             let stmt = quote! { #holes.events.push(#rc); };
-            self.push(stmt);
+            // Shadow-wrap like every other hole kind: without it
+            // the handler's `move` closure consumes a non-Copy
+            // capture (a `for` row item) and later holes in the
+            // same element borrow the moved value (E0382).
+            self.push(self.wrap(&caps, &expr.to_token_stream(), stmt));
             event_ts.push(quote! { (#kn, #idx) });
         }
 
