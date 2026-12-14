@@ -1320,7 +1320,7 @@ impl<T> Signal<T> {
         })
         .expect("RuSS reactive: Signal::with outside a runtime");
         track_read(SourceId::Signal(self.key), version);
-        let result = with_runtime(|rt| {
+        with_runtime(|rt| {
             let cell = rt
                 .signal_cell(self.key)
                 .expect("RuSS reactive: stale Signal handle (scope disposed?)");
@@ -1330,8 +1330,7 @@ impl<T> Signal<T> {
                 .expect("RuSS reactive: Signal type mismatch");
             f(value)
         })
-        .expect("RuSS reactive: Signal::with outside a runtime");
-        result
+        .expect("RuSS reactive: Signal::with outside a runtime")
     }
 
     /// Write `value`. Returns `true` if the value changed (and
@@ -1441,6 +1440,56 @@ impl<T> Clone for Memo<T> {
     }
 }
 impl<T> Copy for Memo<T> {}
+
+impl<T> Memo<T>
+where
+    T: Clone + PartialEq + 'static,
+{
+    /// A memo whose value is a signal handle's current value,
+    /// created WITHOUT running a computation (`memo_runs` does
+    /// not move): the memo starts Dirty, settles on first read by
+    /// evaluating `read` there, and thereafter recomputes exactly
+    /// when the signal changes. This is the D8 `Signal<T>` prop
+    /// pass-through — one uniform handle type for the child,
+    /// none of the eager `Memo::new` cost for a handle that is
+    /// already reactive. (A lazy memo cannot be built with
+    /// `Memo::new`: its `build` computes eagerly, so its first
+    /// `run_memo_free` would count.)
+    pub fn const_from_signal<S, F>(signal: S, mut read: F) -> Self
+    where
+        S: 'static,
+        F: FnMut(&S) -> T + 'static,
+    {
+        let erased: BoxFnMut = Box::new(move || Box::new(read(&signal)) as Erased);
+        let key = with_runtime(|rt| {
+            let key = rt.alloc_comp(CompKind::Memo {
+                compute: erased,
+                value: None,
+                equal: Some(Rc::new(|a: &dyn Any, b: &dyn Any| {
+                    match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+                })),
+            });
+            if let Some(scope_id) = rt.current_scope
+                && let Some(Some(scope)) = rt.scopes.get_mut(scope_id)
+            {
+                scope.computations.push(key);
+            }
+            // alloc_comp starts Dirty; restated so the
+            // settle-on-first-read contract is local, not
+            // inherited by accident.
+            key
+        })
+        .expect("RuSS reactive: Memo::const_from_signal outside a runtime");
+        Self {
+            key,
+            _marker: PhantomData,
+            _value: PhantomData,
+        }
+    }
+}
 
 impl<T> Memo<T>
 where
@@ -2250,7 +2299,7 @@ mod tests {
         // it re-runs on write, and ONLY on a real change.
         let seen = Rc::new(RefCell::new(String::new()));
         let seen2 = seen.clone();
-        let s3 = s.clone();
+        let s3 = s;
         let _e = Effect::new(move || {
             *seen2.borrow_mut() = s3.with(|v| v.to_uppercase());
         });
@@ -2264,7 +2313,7 @@ mod tests {
         // untracked() suppresses the subscription, as with get().
         let runs = Rc::new(Cell::new(0));
         let runs2 = runs.clone();
-        let s4 = s.clone();
+        let s4 = s;
         let _e2 = Effect::new(move || {
             runs2.set(runs2.get() + 1);
             let _ = untracked(|| s4.with(|v| v.len()));
@@ -2274,11 +2323,39 @@ mod tests {
     }
 
     #[test]
+    fn memo_const_from_signal_is_lazy_and_tracks() {
+        // D8 Signal-prop pass-through: creating the memo must
+        // not run a computation; first read settles it once,
+        // later writes recompute through the signal.
+        let _g = fresh();
+        set_defer_flush(false);
+        let s = Signal::new(3i32);
+        let before = stats();
+        let m = Memo::const_from_signal(s, |s: &Signal<i32>| s.get());
+        assert_eq!(
+            stats().memo_runs,
+            before.memo_runs,
+            "no eager run at creation"
+        );
+        assert_eq!(m.get(), 3);
+        assert_eq!(
+            stats().memo_runs - before.memo_runs,
+            1,
+            "settles once on first read"
+        );
+        let seen = Rc::new(Cell::new(0i32));
+        let seen2 = seen.clone();
+        let _e = Effect::new(move || seen2.set(m.get()));
+        s.set(4);
+        assert_eq!(seen.get(), 4);
+    }
+
+    #[test]
     fn memo_with_borrows_and_tracks() {
         let _g = fresh();
         set_defer_flush(false);
         let s = Signal::new("abc".to_string());
-        let s2 = s.clone();
+        let s2 = s;
         let m = Memo::new(move || s2.get() + "d");
         assert_eq!(m.with(|v| v.len()), 4);
         let seen = Rc::new(Cell::new(0usize));
