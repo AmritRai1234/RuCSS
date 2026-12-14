@@ -648,16 +648,27 @@ impl LayoutTree {
                 } else {
                     u32::MAX
                 };
+                // Width-sensitive: an exact available-width match is
+                // required to replay. A shape measured at a wider offer
+                // re-wraps at a narrower one (different line count /
+                // height), so cross-offer replay is unsafe for wrapped
+                // text. (Single-line texts replay via TextEngine's
+                // wider-offer hit without a shaping run.)
+                // Width-sensitive: only an exact available-width match
+                // replays. A shape measured at a wider offer re-wraps
+                // at a narrower one (different line count / height), so
+                // cross-offer replay is unsafe for wrapped text. The
+                // shaping cost is still avoided by TextEngine's
+                // single-line wider-offer replay (text.rs).
                 let hit = memo.get(&arena_id).and_then(|m| {
-                    if m.text == *text
-                        && m.style == tstyle
-                        && m.align == tal
-                        && m.available_width_bits == width_bits
+                    if m.text != *text
+                        || m.style != tstyle
+                        || m.align != tal
+                        || m.available_width_bits != width_bits
                     {
-                        Some(m.size)
-                    } else {
-                        None
+                        return None;
                     }
+                    Some(m.size)
                 });
                 let size = match hit {
                     Some(size) => size,

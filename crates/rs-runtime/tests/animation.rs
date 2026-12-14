@@ -630,7 +630,7 @@ fn hit_test_uses_inverse_transform() {
     pipe.dispatch(InputEvent::PointerMove { x: bx + 0.5, y: cy });
     pipe.frame(AVAIL);
     assert_ne!(
-        pipe.input.hover_target(),
+        pipe.input.borrow().hover_target(),
         Some(btn),
         "hover also misses the unscaled corner"
     );

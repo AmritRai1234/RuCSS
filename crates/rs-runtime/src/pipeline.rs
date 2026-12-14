@@ -30,7 +30,7 @@
 //! caller-owned [`Counters`]; `restyles`, `last_layout_visited`
 //! and the engine's `shaping_runs` are read directly.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -54,6 +54,11 @@ pub enum FrameOutcome {
     Drew,
 }
 
+/// A post-dispatch mount closure queued by a handler (M8.1):
+/// applied after dispatch completes and all `RefCell` borrows are
+/// dropped, so no borrow ever spans user code.
+pub(crate) type PendingMount = Box<dyn FnOnce()>;
+
 /// The M5 frame pipeline.
 pub struct Pipeline {
     arena: Rc<RefCell<NodeArena>>,
@@ -69,7 +74,60 @@ pub struct Pipeline {
     pub counters: Counters,
     pub restyles: u64,
     /// M6: synthetic/winit input dispatch + text fields.
-    pub input: InputDispatcher,
+    ///
+    /// M8.1: wrapped in `Rc<RefCell<..>>` because mount/unmount
+    /// (template builder, handlers) touches the dispatcher while
+    /// the pipeline itself is borrowed elsewhere (dispatch, frame
+    /// tree ops). **Borrow rule (M8.1): no `RefCell` borrow — on
+    /// this cell, the arena cell, or any MountCtx cell — is ever
+    /// held while a user closure runs.** Handlers therefore
+    /// queue structural work through the MountCtx pending queues
+    /// (applied after dispatch completes) instead of touching the
+    /// arena/input cells mid-bubble; scope disposal (reactive-only)
+    /// is immediate and safe. `bubble` clones the handler list in
+    /// a scoped block and drops the map borrow before invoking.
+    pub input: Rc<RefCell<InputDispatcher>>,
+    /// Template-builder structural sink (M8.1): set by mounts,
+    /// unmounts and reparents; merged in `frame()` as ONE
+    /// structural flag (one layout pass per frame, never one per
+    /// node).
+    pub(crate) structural_sink: Rc<Cell<bool>>,
+    /// Nodes created since the pipeline's last style computation
+    /// (M8.1 mount path): their styles are computed in `frame()`
+    /// before layout, in creation (preorder) order.
+    pub(crate) new_nodes_sink: Rc<RefCell<Vec<NodeId>>>,
+    /// Arena removals deferred until dispatch completes (M8.1):
+    /// a handler that unmounts its own element (or flips an `if`
+    /// containing it) queues here; `dispatch` applies them after
+    /// the bubble finishes and its cell borrows are dropped.
+    pub(crate) pending_removals: Rc<RefCell<Vec<NodeId>>>,
+    /// Mounts deferred until dispatch completes (M8.1): a
+    /// handler that mounts nodes queues a closure here; applied
+    /// after dispatch (same post-dispatch drain as removals).
+    pub(crate) pending_mounts: Rc<RefCell<Vec<PendingMount>>>,
+
+    /// True while `dispatch` is running user handlers (M8.1):
+    /// mount/unmount calls through a MountCtx queue instead of
+    /// touching the arena (whose cell the dispatch holds).
+    pub(crate) dispatching: Rc<Cell<bool>>,
+    /// Cumulative DOM moves performed by keyed `for` diffs
+    /// (M8.1): the LIS minimal-move claim is asserted against
+    /// this counter in tests, not assumed.
+    pub(crate) dom_moves: Rc<Cell<u64>>,
+    /// Scoped component styles (M8.1): (scope_id, rules, keyframes)
+    /// in registration order. `rules`/`keyframes` fields stay the
+    /// GLOBAL sets; effective sets are globals + scoped in
+    /// registration order (`effective_rules`/`effective_keyframes`,
+    /// cached and rebuilt on add/reload). Hot reload of the
+    /// *global* stylesheet keeps scoped sets (`reload_styles`
+    /// only swaps globals); `reload_scoped` is the M9 hot-swap
+    /// seam for one component.
+    scoped_rules: Vec<(String, Vec<StyleRuleOwned>, Vec<KeyframesRule>)>,
+    effective_rules_cache: Rc<RefCell<Vec<StyleRuleOwned>>>,
+    effective_keyframes_cache: Rc<RefCell<Vec<KeyframesRule>>>,
+    /// Shared ctx cells for the template builder (built once per
+    /// `mount_component` from the fields above).
+    pub(crate) ctx_cells: crate::template::CtxCells,
     /// M6: scroll offsets hook for hit testing (always empty until
     /// scrolling lands; threaded so hit testing never rewrites).
     pub scroll_offsets: HashMap<NodeId, (f32, f32)>,
@@ -152,7 +210,7 @@ impl Pipeline {
         let styles = compute_styles(&arena, &rules);
         let tree = LayoutTree::new(&arena, &styles);
         let base_styles = styles.clone();
-        Self {
+        let mut this = Self {
             arena: Rc::new(RefCell::new(arena)),
             restyle_needed: Rc::new(RefCell::new(false)),
             rules,
@@ -164,7 +222,17 @@ impl Pipeline {
             structural: true,
             counters: Counters::new(),
             restyles: 0,
-            input: InputDispatcher::new(),
+            input: Rc::new(RefCell::new(InputDispatcher::new())),
+            structural_sink: Rc::new(Cell::new(false)),
+            new_nodes_sink: Rc::new(RefCell::new(Vec::new())),
+            pending_removals: Rc::new(RefCell::new(Vec::new())),
+            pending_mounts: Rc::new(RefCell::new(Vec::new())),
+            dispatching: Rc::new(Cell::new(false)),
+            dom_moves: Rc::new(Cell::new(0)),
+            scoped_rules: Vec::new(),
+            effective_rules_cache: Rc::new(RefCell::new(Vec::new())),
+            effective_keyframes_cache: Rc::new(RefCell::new(Vec::new())),
+            ctx_cells: crate::template::CtxCells::empty(),
             scroll_offsets: HashMap::new(),
             clock_ms: 0,
             caret_on: true,
@@ -184,7 +252,232 @@ impl Pipeline {
             anim_overrides: HashMap::new(),
             base_styles,
             anim_sync_pending: HashMap::new(),
+        };
+        this.ctx_cells = crate::template::CtxCells::from_pipeline(
+            &this.arena,
+            &this.input,
+            &this.text_dirty_sink,
+            &this.restyle_needed,
+            &this.structural_sink,
+            &this.new_nodes_sink,
+            &this.pending_removals,
+            &this.pending_mounts,
+            &this.dispatching,
+            &this.dom_moves,
+        );
+        this.effective_rules_cache = Rc::new(RefCell::new(this.rules.clone()));
+        this
+    }
+
+    /// Effective rule set = globals + per-scope sets in
+    /// registration order (cached; rebuilt only on add/reload).
+    fn rebuild_effective(&mut self) {
+        let mut rules = self.rules.clone();
+        let mut keyframes = self.keyframes.clone();
+        for (_scope, srules, skf) in &self.scoped_rules {
+            rules.extend(srules.iter().cloned());
+            keyframes.extend(skf.iter().cloned());
         }
+        *self.effective_rules_cache.borrow_mut() = rules;
+        *self.effective_keyframes_cache.borrow_mut() = keyframes;
+    }
+
+    /// Snapshot of the effective rules for a cascade call.
+    /// Fast path (no scoped sets): borrow `self.rules` directly.
+    fn effective_rules(&self) -> std::borrow::Cow<'_, [StyleRuleOwned]> {
+        if self.scoped_rules.is_empty() {
+            std::borrow::Cow::Borrowed(&self.rules)
+        } else {
+            std::borrow::Cow::Owned(self.effective_rules_cache.borrow().clone())
+        }
+    }
+
+    fn effective_keyframes(&self) -> std::borrow::Cow<'_, [KeyframesRule]> {
+        if self.scoped_rules.is_empty() {
+            std::borrow::Cow::Borrowed(&self.keyframes)
+        } else {
+            std::borrow::Cow::Owned(self.effective_keyframes_cache.borrow().clone())
+        }
+    }
+
+    /// Register (or replace) one component's scoped stylesheet
+    /// (M8.1): parses + scopes `css` under `scope_id` at runtime
+    /// (the macro emits raw text + id only), then restyles by
+    /// diff over the effective set. Hover/focus interaction state
+    /// is untouched — the restyle never clears it. Returns
+    /// parser warnings (line-mapped to `filename`).
+    pub fn add_scoped_styles(
+        &mut self,
+        css: &str,
+        scope_id: &str,
+        filename: &str,
+    ) -> Vec<rs_style::CssWarning> {
+        let (rules, warnings, keyframes) = rs_style::scope_stylesheet(css, filename, scope_id);
+        self.set_scoped_styles(scope_id, rules, keyframes);
+        warnings
+    }
+
+    /// M9 hot-swap seam: replace one scope's rules in place
+    /// (same as `add_scoped_styles` on an existing scope). Kept
+    /// as its own entry point so the swap path never has to know
+    /// registration order bookkeeping.
+    pub fn reload_scoped(
+        &mut self,
+        scope_id: &str,
+        css: &str,
+        filename: &str,
+    ) -> Vec<rs_style::CssWarning> {
+        self.add_scoped_styles(css, scope_id, filename)
+    }
+
+    fn set_scoped_styles(
+        &mut self,
+        scope_id: &str,
+        rules: Vec<StyleRuleOwned>,
+        keyframes: Vec<KeyframesRule>,
+    ) {
+        match self
+            .scoped_rules
+            .iter_mut()
+            .find(|(id, _, _)| id == scope_id)
+        {
+            Some(entry) => {
+                entry.1 = rules;
+                entry.2 = keyframes;
+            }
+            None => self
+                .scoped_rules
+                .push((scope_id.to_string(), rules, keyframes)),
+        }
+        self.rebuild_effective();
+        self.restyles += 1;
+        let effective: Vec<StyleRuleOwned> = self.effective_rules_cache.borrow().clone();
+        let new_styles = {
+            let a = self.arena.borrow();
+            compute_styles(&a, &effective)
+        };
+        self.apply_style_diff(new_styles);
+    }
+
+    /// Shared restyle-by-diff tail (reload + scoped reload):
+    /// categorizes changed nodes into the dirty sets, pushes
+    /// tree styles, queues animation syncs, prunes stale
+    /// entries. Interaction state (hover/focus) is never touched.
+    fn apply_style_diff(&mut self, new_styles: HashMap<NodeId, ComputedStyle>) {
+        let mut display_flipped = false;
+        for (id, ns) in &new_styles {
+            if let Some(old) = self.base_styles.get(id) {
+                if old == ns {
+                    continue;
+                }
+                if old.display != ns.display {
+                    display_flipped = true;
+                }
+                match crate::restyle::categorize(old, ns) {
+                    Some(crate::restyle::Category::Layout) => {
+                        self.dirty_layout.insert(*id);
+                        self.dirty_paint.insert(*id);
+                    }
+                    Some(crate::restyle::Category::Paint) => {
+                        self.dirty_paint.insert(*id);
+                    }
+                    Some(crate::restyle::Category::Composite) => {
+                        self.dirty_composite.insert(*id);
+                        self.dirty_paint.insert(*id);
+                    }
+                    None => {}
+                }
+            } else {
+                self.dirty_layout.insert(*id);
+                self.dirty_paint.insert(*id);
+            }
+        }
+        if display_flipped {
+            self.mark_structural();
+        }
+        let changed: HashSet<NodeId> = new_styles
+            .iter()
+            .filter(|(id, ns)| self.base_styles.get(*id) != Some(*ns))
+            .map(|(id, _)| *id)
+            .collect();
+        for (id, ns) in &new_styles {
+            if self.styles.get(id) != Some(ns) {
+                self.tree.set_style(*id, ns);
+            }
+        }
+        for id in &changed {
+            if let (Some(old), Some(ns)) = (
+                self.base_styles.get(id).cloned(),
+                new_styles.get(id).cloned(),
+            ) {
+                self.maybe_queue_anim_sync(*id, Some(&old), &ns);
+            }
+        }
+        let stale: Vec<NodeId> = self
+            .base_styles
+            .keys()
+            .filter(|id| !new_styles.contains_key(id))
+            .copied()
+            .collect();
+        for id in &stale {
+            self.base_styles.remove(id);
+            self.styles.remove(id);
+        }
+        self.base_styles = new_styles.clone();
+        self.refresh_effective_for_changed(&changed);
+        self.styles = new_styles;
+    }
+
+    /// Mount a component template (M8.1): registers its scoped
+    /// styles (if any text), roots it in a fresh reactive scope,
+    /// and instantiates nodes/effects/event wiring through the
+    /// one builder (`crate::template`). The returned `Mounted`
+    /// owns the component: dropping/disposing it tears down the
+    /// scope and (outside dispatch) the arena subtree.
+    pub fn mount_component(
+        &mut self,
+        tpl: &'static crate::template::Template,
+        holes: Rc<crate::template::HoleSet>,
+    ) -> crate::template::Mounted {
+        if !tpl.style.trim().is_empty() {
+            let (rules, _w, keyframes) =
+                rs_style::scope_stylesheet(tpl.style, tpl.scope_id, tpl.scope_id);
+            self.set_scoped_styles(tpl.scope_id, rules, keyframes);
+        }
+        let mut ctx = crate::template::MountCtx::new(self.ctx_cells.clone(), holes);
+        // No preset scope_class: mount() reads it as the PARENT
+        // class for the root rule — the pipeline root has none.
+        ctx.mount(tpl, None)
+    }
+
+    /// Mount a component template under an existing parent
+    /// (siblings under a previously mounted root).
+    pub fn mount_component_at(
+        &mut self,
+        tpl: &'static crate::template::Template,
+        holes: Rc<crate::template::HoleSet>,
+        parent: NodeId,
+    ) -> crate::template::Mounted {
+        if !tpl.style.trim().is_empty() {
+            let (rules, _w, keyframes) =
+                rs_style::scope_stylesheet(tpl.style, tpl.scope_id, tpl.scope_id);
+            self.set_scoped_styles(tpl.scope_id, rules, keyframes);
+        }
+        let mut ctx = crate::template::MountCtx::new(self.ctx_cells.clone(), holes);
+        ctx.mount(tpl, Some(parent))
+    }
+
+    /// A builder ctx over this pipeline's cells (tests, hand-built
+    /// apps, and `component!` glue that mounts fragments under
+    /// existing nodes).
+    pub fn mount_ctx(&self, holes: Rc<crate::template::HoleSet>) -> crate::template::MountCtx {
+        crate::template::MountCtx::new(self.ctx_cells.clone(), holes)
+    }
+
+    /// Cumulative DOM moves performed by keyed `for` diffs
+    /// (M8.1): asserted directly in LIS tests.
+    pub fn dom_moves(&self) -> u64 {
+        self.dom_moves.get()
     }
 
     /// Install `@keyframes` rules (from `parse_stylesheet`'s third
@@ -192,6 +485,7 @@ impl Pipeline {
     /// once rects exist (deferred to the first frame if none yet).
     pub fn set_keyframes(&mut self, keyframes: Vec<KeyframesRule>) {
         self.keyframes = keyframes;
+        self.rebuild_effective();
         for id in self.base_styles.keys().copied().collect::<Vec<_>>() {
             self.anim_sync_pending.entry(id).or_insert(None);
         }
@@ -268,8 +562,9 @@ impl Pipeline {
         let on = (self.clock_ms / 500).is_multiple_of(2);
         if on != self.caret_on {
             self.caret_on = on;
-            if let Some(f) = self.input.focused()
-                && let Some(st) = self.input.field_mut(f)
+            let mut inp = self.input.borrow_mut();
+            if let Some(f) = inp.focused()
+                && let Some(st) = inp.field_mut(f)
             {
                 st.caret_visible = on;
             }
@@ -284,15 +579,16 @@ impl Pipeline {
             return false;
         }
         self.caret_on = on;
-        if let Some(f) = self.input.focused()
-            && let Some(st) = self.input.field_mut(f)
+        let mut inp = self.input.borrow_mut();
+        if let Some(f) = inp.focused()
+            && let Some(st) = inp.field_mut(f)
         {
             st.caret_visible = on;
         }
-        if let Some(f) = self.input.focused()
-            && !self.input.dirty_fields.contains(&f)
+        if let Some(f) = inp.focused()
+            && !inp.dirty_fields.contains(&f)
         {
-            self.input.dirty_fields.push(f);
+            inp.dirty_fields.push(f);
         }
         true
     }
@@ -434,7 +730,9 @@ impl Pipeline {
     /// into the text child on the next frame (caret clamped).
     pub fn bind_field(&mut self, field: NodeId, signal: Signal<String>) -> Option<NodeId> {
         let a = self.arena.borrow();
-        self.input.register_field(&a, field, Some(signal))
+        self.input
+            .borrow_mut()
+            .register_field(&a, field, Some(signal))
     }
 
     pub fn engine(&self) -> &TextEngine {
@@ -545,103 +843,25 @@ impl Pipeline {
     }
 
     pub fn reload_styles(&mut self, rules: Vec<StyleRuleOwned>) {
-        // Diff + arena dirty flags via the M4 restyler. The old
-        // map is borrowed immutably through the call (apply_styles
-        // only reads it); the restyler marks per-node category
-        // flags, which we harvest into the dirty sets right after
-        // (M6.1: flags stay the restyler's interface, sets are the
-        // frame's — harvesting is O(changed), via the flags the
-        // restyler just set on those nodes only).
-        let (new_styles, _stats) = {
+        // Global swap only (M8.1): scoped sets survive. The diff
+        // runs over the EFFECTIVE set (globals + scoped).
+        self.rules = rules;
+        self.rebuild_effective();
+        let effective: Vec<StyleRuleOwned> = self.effective_rules_cache.borrow().clone();
+        let new_styles = {
             let mut a = self.arena.borrow_mut();
-            crate::restyle::apply_styles(&mut a, &self.styles, &rules)
+            let (ns, _stats) = crate::restyle::apply_styles(&mut a, &self.styles, &effective);
+            ns
         };
         // M7 reload semantics: transitions SNAP (no animation on
         // reload — the M4 decision, kept). Running transitions are
         // dropped; keyframe animations re-sync against the new
-        // rules (queued in `reload_styles_with_keyframes` / below
-        // when the name changed). The style map already carries
-        // end values, so the snap needs no further work.
-        //
-        // `anim_overrides` is deliberately NOT cleared here: it
-        // holds last frame's composed values, and the frame tick
-        // treats transitions between that map and the (now empty)
-        // tick result as "overrides vanished" — restoring pristine
-        // styles and dirty-painting the affected nodes so the snap
-        // frame actually redraws the new end values instead of
-        // keeping the last mid-flight pixels. Clearing it here
-        // would make the tick see no transition and return Clean
-        // over a stale image. (Same reasoning in
-        // `set_reduced_motion`.)
+        // rules. `anim_overrides` is deliberately NOT cleared
+        // here (see the tick: vanished overrides restore pristine
+        // values so the snap frame redraws end values).
         self.anim.stop_all();
-        self.rules = rules;
         self.restyles += 1;
-        let mut display_flipped = false;
-        {
-            for (id, ns) in &new_styles {
-                if let Some(old) = self.base_styles.get(id) {
-                    if old == ns {
-                        continue;
-                    }
-                    if old.display != ns.display {
-                        display_flipped = true;
-                    }
-                    match crate::restyle::categorize(old, ns) {
-                        Some(crate::restyle::Category::Layout) => {
-                            self.dirty_layout.insert(*id);
-                            self.dirty_paint.insert(*id);
-                        }
-                        Some(crate::restyle::Category::Paint) => {
-                            self.dirty_paint.insert(*id);
-                        }
-                        Some(crate::restyle::Category::Composite) => {
-                            self.dirty_composite.insert(*id);
-                            self.dirty_paint.insert(*id);
-                        }
-                        None => {}
-                    }
-                } else {
-                    self.dirty_layout.insert(*id);
-                    self.dirty_paint.insert(*id);
-                }
-            }
-        }
-        if display_flipped {
-            self.mark_structural();
-        }
-        let changed: HashSet<NodeId> = new_styles
-            .iter()
-            .filter(|(id, ns)| self.base_styles.get(*id) != Some(*ns))
-            .map(|(id, _)| *id)
-            .collect();
-        for (id, ns) in &new_styles {
-            if self.styles.get(id) != Some(ns) {
-                self.tree.set_style(*id, ns);
-            }
-        }
-        // Diff against PRISTINE styles (M7): `styles` may hold
-        // last frame's effective (overridden) values.
-        for id in &changed {
-            if let (Some(old), Some(ns)) = (
-                self.base_styles.get(id).cloned(),
-                new_styles.get(id).cloned(),
-            ) {
-                self.maybe_queue_anim_sync(*id, Some(&old), &ns);
-            }
-        }
-        let stale: Vec<NodeId> = self
-            .base_styles
-            .keys()
-            .filter(|id| !new_styles.contains_key(id))
-            .copied()
-            .collect();
-        for id in &stale {
-            self.base_styles.remove(id);
-            self.styles.remove(id);
-        }
-        self.base_styles = new_styles.clone();
-        self.refresh_effective_for_changed(&changed);
-        self.styles = new_styles;
+        self.apply_style_diff(new_styles);
     }
 
     /// Restyle exactly the nodes in `changed` whose computed style
@@ -719,7 +939,8 @@ impl Pipeline {
             };
             let new_style = {
                 let a = self.arena.borrow();
-                compute_style_one(&a, &self.rules, id, parent_style.as_ref())
+                let eff = self.effective_rules();
+                compute_style_one(&a, &eff, id, parent_style.as_ref())
             };
             let old_style = self.base_styles.get(&id).cloned();
             if old_style.as_ref() == Some(&new_style) {
@@ -791,17 +1012,31 @@ impl Pipeline {
         // M6.1: field-disjoint borrows — `&self.styles` while
         // `&mut self.input` and the arena cell are borrowed (no
         // whole-map clone per event any more).
-        let mut a = self.arena.borrow_mut();
-        let ctx = HitContext {
-            rects: &self.last_rects,
-            scroll_offsets: &self.scroll_offsets,
-            matrices: self.paint.world_matrices(),
+        // M8.1 borrow discipline: the arena cell and the input
+        // cell are held across `dispatch_with_engine` (hit tests
+        // and bubble need them), so NO user handler may borrow
+        // either cell while it runs. Handlers that mount/unmount
+        // go through a MountCtx, which queues the arena work
+        // (`pending_mounts`/`pending_removals`) and applies it
+        // after this call returns — below, with all borrows
+        // dropped. Scope disposal is reactive-only and immediate.
+        self.dispatching.set(true);
+        let changed = {
+            let mut a = self.arena.borrow_mut();
+            let ctx = HitContext {
+                rects: &self.last_rects,
+                scroll_offsets: &self.scroll_offsets,
+                matrices: self.paint.world_matrices(),
+            };
+            let mut inp = self.input.borrow_mut();
+            inp.dispatch_with_engine(&mut a, &self.styles, &ctx, ev, &mut engine, &measure)
         };
-        let changed =
-            self.input
-                .dispatch_with_engine(&mut a, &self.styles, &ctx, ev, &mut engine, &measure);
-        drop(a);
+        self.dispatching.set(false);
         self.engine = engine;
+        // Apply queued structural work (mounts first, then
+        // removals — a handler may mount then unmount; removal
+        // of a just-mounted root is still well-defined).
+        crate::template::apply_pending(&self.ctx_cells);
         self.pending_interaction.extend(changed.iter().copied());
         changed
     }
@@ -820,7 +1055,7 @@ impl Pipeline {
         // `advance_time` instead (blink still toggles through the
         // shared inner), so this gate only guards the pure-blink
         // timer path.
-        if !self.input.blink_active() && !self.anim.is_active_at(self.clock_ms) {
+        if !self.input.borrow().blink_active() && !self.anim.is_active_at(self.clock_ms) {
             return false;
         }
         self.advance_time_inner(dt_ms)
@@ -843,6 +1078,17 @@ impl Pipeline {
                 self.dirty_paint.insert(id);
             }
         }
+        // M8.1: merged builder sinks — structural changes (mounts,
+        // unmounts, reparents) collapse into ONE structural flag
+        // (one layout pass this frame, never one per node), and
+        // freshly created nodes get styles computed (preorder via
+        // the sink's creation order == parent-before-child)
+        // before layout consumes them.
+        crate::template::apply_pending(&self.ctx_cells);
+        if self.structural_sink.replace(false) {
+            self.mark_structural();
+        }
+        self.drain_new_nodes();
         let mut interaction = self.take_pending_interaction();
         // Step 0: coalesced hover (once per frame, latest position).
         // Field-disjoint borrows (M6.1): no `styles` clone.
@@ -853,7 +1099,10 @@ impl Pipeline {
                 scroll_offsets: &self.scroll_offsets,
                 matrices: self.paint.world_matrices(),
             };
-            let ch = self.input.update_hover(&mut a, &self.styles, &ctx);
+            let ch = self
+                .input
+                .borrow_mut()
+                .update_hover(&mut a, &self.styles, &ctx);
             interaction.extend(ch);
         }
         let mut restyled = false;
@@ -872,7 +1121,8 @@ impl Pipeline {
             self.restyles += 1;
             let new_styles = {
                 let a = self.arena.borrow();
-                compute_styles(&a, &self.rules)
+                let eff = self.effective_rules();
+                compute_styles(&a, &eff)
             };
             let mut display_flipped = false;
             let mut any_layout = false;
@@ -939,14 +1189,20 @@ impl Pipeline {
         // Signal->field sync (external writes into bound inputs).
         let field_changed = {
             let mut a = self.arena.borrow_mut();
-            self.input.sync_from_signals(&mut a)
+            self.input.borrow_mut().sync_from_signals(&mut a)
         };
         if field_changed {
             // Precisely the synced fields' text nodes (M5 rule).
-            for id in self.input.dirty_fields.clone() {
-                if let Some(st) = self.input.field(id) {
-                    self.note_layout_dirty(st.text_node);
-                }
+            let dirty: Vec<NodeId> = self.input.borrow().dirty_fields.clone();
+            let tns: Vec<NodeId> = {
+                let inp = self.input.borrow();
+                dirty
+                    .iter()
+                    .filter_map(|id| inp.field(*id).map(|st| st.text_node))
+                    .collect()
+            };
+            for tn in tns {
+                self.note_layout_dirty(tn);
             }
         }
         // Deferred step-4 layout work from the previous frame.
@@ -1004,7 +1260,7 @@ impl Pipeline {
             && self.dirty_paint.is_empty()
             && self.dirty_composite.is_empty()
             && self.pending_layout.is_empty()
-            && self.input.dirty_fields.is_empty()
+            && self.input.borrow().dirty_fields.is_empty()
             && !field_changed
             && !restyled
         {
@@ -1122,7 +1378,7 @@ impl Pipeline {
             || restyled_layout_override;
         let paint_dirty = !self.dirty_paint.is_empty()
             || !self.dirty_composite.is_empty()
-            || !self.input.dirty_fields.is_empty();
+            || !self.input.borrow().dirty_fields.is_empty();
         if !needs_layout && !paint_dirty && !field_changed && !anim_any {
             return (FrameOutcome::Clean, Vec::new());
         }
@@ -1146,6 +1402,9 @@ impl Pipeline {
         if self.structural {
             let a = self.arena.borrow();
             self.anim.retain_alive(|id| a.get(id).is_some());
+            self.input
+                .borrow_mut()
+                .retain_alive(|id| a.get(id).is_some());
             self.anim_overrides.retain(|id, _| a.get(*id).is_some());
             // Prune style entries of removed nodes so `base_styles`
             // tracks the live tree (the stylesheet-swap path prunes
@@ -1220,10 +1479,11 @@ impl Pipeline {
                 };
                 let rect = self.rect_or_zero(id);
                 let before = self.anim.live_count();
+                let eff_kf: Vec<KeyframesRule> = self.effective_keyframes().into_owned();
                 self.anim.sync_animation(
                     id,
                     &style,
-                    &self.keyframes,
+                    &eff_kf,
                     rect,
                     self.clock_ms,
                     previous_name.as_deref(),
@@ -1284,7 +1544,9 @@ impl Pipeline {
                     scroll_offsets: &self.scroll_offsets,
                     matrices: self.paint.world_matrices(),
                 };
-                self.input.update_hover(&mut a, &self.styles, &ctx)
+                self.input
+                    .borrow_mut()
+                    .update_hover(&mut a, &self.styles, &ctx)
             };
             if !ch.is_empty() {
                 let (n, needs_layout2) = self.restyle_changed(&ch);
@@ -1321,13 +1583,49 @@ impl Pipeline {
             &self.anim_overrides,
         );
         self.append_caret_overlays(&mut cmds);
-        self.input.dirty_fields.clear();
+        self.input.borrow_mut().dirty_fields.clear();
         self.dirty_layout.clear();
         self.dirty_composite.clear();
         self.clear_flagged(&paint_dirty_set);
         self.counters.inc_frames();
         self.counters.inc_rebuilds();
         (FrameOutcome::Drew, cmds)
+    }
+
+    /// Compute styles for nodes created by template mounts since
+    /// the last frame (M8.1): preorder (creation order is
+    /// parent-before-child), inheriting from the parent's current
+    /// style, then publish into base/effective maps + tree.
+    fn drain_new_nodes(&mut self) {
+        let fresh: Vec<NodeId> = self.new_nodes_sink.borrow_mut().drain(..).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let eff: Vec<StyleRuleOwned> = self.effective_rules_cache.borrow().clone();
+        // Compute under the arena borrow; publish after dropping.
+        let computed: Vec<(NodeId, ComputedStyle)> = {
+            let a = self.arena.borrow();
+            let mut out = Vec::new();
+            for id in &fresh {
+                if a.get(*id).is_none() {
+                    continue;
+                }
+                let parent_style = a
+                    .get(*id)
+                    .and_then(|n| n.parent)
+                    .and_then(|par| self.base_styles.get(&par))
+                    .cloned();
+                let style = compute_style_one(&a, &eff, *id, parent_style.as_ref());
+                out.push((*id, style));
+            }
+            out
+        };
+        for (id, style) in computed {
+            self.maybe_queue_anim_sync(id, None, &style);
+            self.tree.set_style(id, &style);
+            self.base_styles.insert(id, style.clone());
+            self.styles.insert(id, style);
+        }
     }
 
     /// Pending interaction-changed nodes recorded by `dispatch`
@@ -1345,12 +1643,14 @@ impl Pipeline {
     /// while `caret_visible`.
     fn append_caret_overlays(&mut self, cmds: &mut Vec<DrawCmd>) {
         use rs_render::display_list::RoundedRect;
-        let dirty = self.input.dirty_fields.clone();
+        let dirty = self.input.borrow().dirty_fields.clone();
         let a = self.arena.borrow();
         for id in dirty {
-            let Some(st) = self.input.field(id) else {
+            let inp = self.input.borrow();
+            let Some(st) = inp.field(id).cloned() else {
                 continue;
             };
+            drop(inp);
             let Some(rect) = self.last_rects.get(&id) else {
                 continue;
             };

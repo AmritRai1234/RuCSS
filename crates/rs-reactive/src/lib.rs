@@ -600,6 +600,7 @@ struct TrackCtx {
     pending: Vec<(SourceId, u64)>,
     /// Saved `pending` buffers for outer computations.
     saved: Vec<Vec<(SourceId, u64)>>,
+    saved_untracked: Vec<usize>,
     untracked_depth: usize,
 }
 
@@ -609,6 +610,7 @@ impl TrackCtx {
             stack: Vec::new(),
             pending: Vec::new(),
             saved: Vec::new(),
+            saved_untracked: Vec::new(),
             untracked_depth: 0,
         }
     }
@@ -623,6 +625,14 @@ fn run_tracked<R>(key: CompKey, f: impl FnOnce() -> R) -> Result<(R, Vec<(Source
         let pending = std::mem::take(&mut t.pending);
         t.saved.push(pending);
         t.stack.push(key);
+        // A computation ALWAYS tracks its own reads, even when it
+        // is created inside an enclosing `untracked(...)` (the
+        // M8.1 `if`/`for` branch mounts: the factory runs under
+        // `untracked`, but the branch's own hole effects must
+        // subscribe). Save/restore the depth around the run.
+        let saved_u = t.untracked_depth;
+        t.saved_untracked.push(saved_u);
+        t.untracked_depth = 0;
     });
     let result = f();
     let result: Option<R> = Some(result);
@@ -632,6 +642,7 @@ fn run_tracked<R>(key: CompKey, f: impl FnOnce() -> R) -> Result<(R, Vec<(Source
     let sources = TRACK.with(|t| {
         let mut t = t.borrow_mut();
         t.stack.pop();
+        t.untracked_depth = t.saved_untracked.pop().unwrap_or(0);
         let pending = std::mem::take(&mut t.pending);
         t.pending = t.saved.pop().unwrap_or_default();
         pending
@@ -855,6 +866,7 @@ impl Drop for RuntimeGuard {
             t.stack.clear();
             t.pending.clear();
             t.saved.clear();
+            t.saved_untracked.clear();
             t.untracked_depth = 0;
         });
         let previous = self.previous.take();
@@ -871,6 +883,13 @@ pub fn install_runtime() -> RuntimeGuard {
         *slot = Some(Runtime::new());
         RuntimeGuard { previous }
     })
+}
+
+/// The currently-entered scope id, if any — the token
+/// `ScopeGuard::enter` returns (M8.1 mount path reads it to pair
+/// `leave` around branch/row mounts driven from parent effects).
+pub fn current_scope_id() -> Option<usize> {
+    with_runtime(|rt| rt.current_scope).unwrap_or(None)
 }
 
 /// RAII scope: computations created while it lives belong to it;
@@ -910,8 +929,59 @@ pub fn scope() -> ScopeGuard {
 
 impl ScopeGuard {
     /// Membership test: is this guard still the live scope?
+    /// (M8.1: reflects enter/leave/dispose state — false after
+    /// `dispose`; `enter` re-activates a guard that was left.)
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Enter this scope: computations created until the matching
+    /// `leave` register here instead of the enclosing scope.
+    /// Returns the previously current scope id (opaque token) to
+    /// hand back to `leave`.
+    ///
+    /// Why: template `if`/`for` branches are (re)mounted from
+    /// inside a *driver effect* whose tracked scope is the parent.
+    /// Without enter/leave, branch effects would register to the
+    /// parent and leak across branch swaps. The builder calls:
+    /// `let prev = branch_scope.enter(); …mount…; branch_scope.leave(prev);`
+    /// `enter` on a disposed guard is a no-op returning `None`.
+    pub fn enter(&mut self) -> Option<usize> {
+        if !self.active {
+            return None;
+        }
+        let id = self.id;
+        let generation = self.generation;
+        with_runtime(|rt| {
+            let alive = rt
+                .scopes
+                .get(id)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.generation == generation);
+            if !alive {
+                return None;
+            }
+            let prev = rt.current_scope;
+            rt.current_scope = Some(id);
+            prev
+        })
+        .expect("RuSS reactive: enter() outside a runtime")
+    }
+
+    /// Leave a scope entered with `enter`: restore the scope that
+    /// was current before it, but only if this guard is still the
+    /// current scope (nested mounts unwind LIFO; a mismatched leave
+    /// must not clobber an outer scope's restoration).
+    pub fn leave(&mut self, prev: Option<usize>) {
+        if !self.active {
+            return;
+        }
+        let id = self.id;
+        with_runtime(|rt| {
+            if rt.current_scope == Some(id) {
+                rt.current_scope = prev;
+            }
+        });
     }
 
     /// Dispose now (idempotent; `Drop` does the same).
@@ -1616,6 +1686,80 @@ mod tests {
         assert_eq!(stats().live_subscriptions, baseline, "scope leak");
         // Writing after disposal: no zombie effect runs.
         s.set(2);
+        assert_eq!(stats().live_subscriptions, baseline);
+    }
+
+    #[test]
+    fn scope_enter_leave_registers_to_fresh_scope_from_inside_effect() {
+        // M8.1: a branch (re)mounted from inside an effect must
+        // register its effects to the FRESH scope, not the
+        // enclosing (driver) scope; disposing the fresh scope
+        // removes every subscription it gained, driver untouched.
+        let _g = fresh();
+        let gate = Signal::new(false);
+        let branch_sig = Signal::new(0);
+        let baseline = stats().live_subscriptions;
+        let runs = Rc::new(Cell::new(0));
+        let stored: Rc<std::cell::RefCell<Option<ScopeGuard>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let r2 = runs.clone();
+        let st2 = stored.clone();
+        let _driver = Effect::new(move || {
+            if !gate.get() {
+                return;
+            }
+            // Mount branch: fresh guard, enter → create effects →
+            // leave; guard kept alive in `stored` for disposal.
+            let mut guard = scope();
+            let prev = guard.enter();
+            let r3 = r2.clone();
+            let _e = Effect::new(move || {
+                r3.set(r3.get() + 1);
+                let _ = branch_sig.get();
+            });
+            guard.leave(prev);
+            *st2.borrow_mut() = Some(guard);
+        });
+        gate.set(true);
+        assert!(runs.get() >= 1, "branch effect ran on mount");
+        assert!(
+            stats().live_subscriptions > baseline + 1,
+            "driver + branch subscriptions live"
+        );
+        // Dispose the branch scope only.
+        stored.borrow_mut().take().expect("guard stored").dispose();
+        assert_eq!(
+            stats().live_subscriptions,
+            baseline + 1,
+            "only the driver (gate) subscription remains"
+        );
+        let before = runs.get();
+        branch_sig.set(42);
+        assert_eq!(runs.get(), before, "disposed branch effect must not run");
+    }
+
+    #[test]
+    fn scope_enter_leave_nested_restores_lifo() {
+        let _g = fresh();
+        let s = Signal::new(0);
+        let baseline = stats().live_subscriptions;
+        let mut a = scope();
+        let mut b = scope();
+        // b is current (created last). Enter a, then b, leave both.
+        let prev_a = a.enter();
+        let _ea = Effect::new(move || {
+            let _ = s.get();
+        });
+        let prev_b = b.enter();
+        let _eb = Effect::new(move || {
+            let _ = s.get();
+        });
+        b.leave(prev_b);
+        a.leave(prev_a);
+        // Both scopes still own one subscription each.
+        assert_eq!(stats().live_subscriptions, baseline + 2);
+        b.dispose();
+        a.dispose();
         assert_eq!(stats().live_subscriptions, baseline);
     }
 

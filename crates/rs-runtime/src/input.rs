@@ -1052,23 +1052,30 @@ impl InputDispatcher {
             ev.target = Some(t);
         }
         let path = Self::path_to_root(arena, t);
+        // M8.1 borrow discipline: the handler list for each node
+        // is cloned in a block that ENDS before any user closure
+        // runs — no `self.handlers` borrow is ever held across a
+        // handler invocation. (Handlers still cannot borrow the
+        // dispatcher cell mid-dispatch — `Pipeline::dispatch`
+        // holds it; mount/unmount goes through the MountCtx
+        // queues instead. Re-entrant registration works because
+        // the list is a clone.)
         rs_reactive::batch(|| {
             for id in &path {
-                let Some(slots) = self.handlers.get(id) else {
-                    continue;
+                let list: Vec<EventHandler> = {
+                    let Some(slots) = self.handlers.get(id) else {
+                        continue;
+                    };
+                    match ev.kind {
+                        EventKind::PointerMove => slots.move_.clone(),
+                        EventKind::PointerPress => slots.press.clone(),
+                        EventKind::PointerRelease => slots.release.clone(),
+                        EventKind::Click => slots.click.clone(),
+                        EventKind::KeyDown => slots.key.clone(),
+                        EventKind::Input => slots.input.clone(),
+                        EventKind::TextInput => slots.key.clone(),
+                    }
                 };
-                let hs = match ev.kind {
-                    EventKind::PointerMove => &slots.move_,
-                    EventKind::PointerPress => &slots.press,
-                    EventKind::PointerRelease => &slots.release,
-                    EventKind::Click => &slots.click,
-                    EventKind::KeyDown => &slots.key,
-                    EventKind::Input => &slots.input,
-                    EventKind::TextInput => &slots.key,
-                };
-                // Clone the Rc list so handlers may register more
-                // handlers (or mutate the dispatcher) re-entrantly.
-                let list: Vec<EventHandler> = hs.clone();
                 for h in list {
                     h(&mut ev);
                 }
@@ -1346,6 +1353,25 @@ impl InputDispatcher {
             }
         }
         changed
+    }
+
+    /// Prune handler/field/hover/capture/focus entries for nodes
+    /// the arena no longer has (M8.1 structural-frame prune,
+    /// alongside the animation retain). Keeps handler maps from
+    /// outliving their subtrees across mount/unmount churn.
+    pub fn retain_alive(&mut self, alive: impl Fn(NodeId) -> bool) {
+        self.handlers.retain(|id, _| alive(*id));
+        self.fields.retain(|id, _| alive(*id));
+        if self.hover.is_some_and(|id| !alive(id)) {
+            self.hover = None;
+        }
+        if self.capture.is_some_and(|id| !alive(id)) {
+            self.capture = None;
+        }
+        if self.focused.is_some_and(|id| !alive(id)) {
+            self.focused = None;
+        }
+        self.dirty_fields.retain(|id| alive(*id));
     }
 
     /// The cursor the platform should show: hovered node's computed

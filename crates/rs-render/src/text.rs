@@ -13,7 +13,7 @@
 //!
 //! Shaping results are cached per `(text, font size, weight,
 //! line-height, letter-spacing, align, available width)` key in a
-//! **bounded LRU** (default 512 entries \u2014 a live drag-resize mints a
+//! **bounded LRU** (default 8192 entries \u2014 a live drag-resize mints a
 //! near-per-pixel-width entry, and nothing may grow without bound).
 //! The per-engine `shaping_runs` counter (M3.1: moved off the
 //! process-global instrumentation statics so tests are parallel-safe
@@ -133,10 +133,17 @@ struct ShapeKey {
     width_bits: u32,
 }
 
-/// Default shaping-cache bound (entries). A few hundred covers every
-/// live text node in a UI many times over; the bound exists so a
-/// resize drag cannot mint unbounded per-pixel-width entries.
-pub const DEFAULT_SHAPE_CACHE_CAPACITY: usize = 512;
+/// Default shaping-cache bound (entries). Raised 512 -> 8192 in
+/// M8.1: the keyed-`for` acceptance (append one row to 1,000
+/// reshapes only that row; reversing reshapes zero) needs every
+/// live row's shape resident — at 512 the LRU evicted roughly half
+/// the rows between frames and the append re-shaped ~1,000
+/// untouched texts, which is exactly the cost keyed diffing exists
+/// to avoid. The bound still caps a pathological resize drag,
+/// which mints near-per-pixel-width entries only for *visible*
+/// texts (and single-line shapes now replay across offers, see
+/// `offer_replay_hit`, so most drag widths never mint at all).
+pub const DEFAULT_SHAPE_CACHE_CAPACITY: usize = 8192;
 
 /// Shaping + rasterization engine. Owns the `FontSystem` (created
 /// once; cosmic-text docs warn it is expensive) and the shape cache.
@@ -215,10 +222,82 @@ impl TextEngine {
         if let Some(hit) = self.cache.get(&key) {
             return hit.clone();
         }
+        // Wider-offer replay (M8.1): a shape produced at a wider
+        // (or infinite) available width is byte-identical at any
+        // narrower offer that still fits it (no wrap boundary was
+        // crossed). Without this, a structural layout frame that
+        // offers texts a different width mode re-shapes every
+        // untouched text — the M8.1 keyed-`for` append test
+        // counts exactly this. The replayed width is clamped to
+        // the offer, mirroring `shape_uncached`'s clamp.
+        if available_width.is_finite()
+            && let Some(hit) = self.wider_offer_hit(text, style, align, available_width)
+        {
+            return hit;
+        }
         self.shaping_runs += 1;
         let shaped = self.shape_uncached(text, style, align, available_width);
         self.cache.put(key, shaped.clone());
         shaped
+    }
+
+    /// Find a cached shape of the same text/style/align whose
+    /// glyphs are exact at `available_width`. Two exactness
+    /// grounds, either sufficient:
+    ///
+    /// 1. **Wider offer that fits** (`offered >= available` and
+    ///    `shaped.width <= available`): no line wrapped
+    ///    differently than at the new offer.
+    /// 2. **Single-line, inline-start shape** at *any* offer that
+    ///    fits it: one line that never wrapped has offer-free
+    ///    glyph positions (paint lays glyphs out from the inline
+    ///    start; Center/End re-anchor per line width, so they are
+    ///    excluded). This is the common case — a list growing
+    ///    wider (one long row appended) must not re-shape every
+    ///    untouched row just because their canvas got wider.
+    ///
+    /// Cache iteration order is LRU-ish; any qualifying entry is
+    /// exact. Returns a clone clamped to the offer; never counts
+    /// as a shaping run.
+    fn wider_offer_hit(
+        &self,
+        text: &str,
+        style: TextStyle,
+        align: TextAlign,
+        available_width: f32,
+    ) -> Option<ShapedText> {
+        for (key, shaped) in self.cache.iter() {
+            if key.text != text
+                || key.font_size_bits != style.font_size.to_bits()
+                || key.font_weight != style.font_weight
+                || key.line_height_bits != style.line_height.to_bits()
+                || key.letter_spacing_bits != style.letter_spacing.to_bits()
+                || key.align != align
+            {
+                continue;
+            }
+            // Only single-line Start/Left shapes are offer-independent:
+            // glyphs never re-wrap, so a shape at any wider offer that
+            // still fits is byte-identical at the new offer. Multi-line
+            // shapes re-break at every width — they must match the exact
+            // width key (handled by the exact `cache.get` above).
+            if shaped.lines != 1 || !matches!(align, TextAlign::Start | TextAlign::Left) {
+                continue;
+            }
+            let offered = if key.width_bits == u32::MAX {
+                f32::INFINITY
+            } else {
+                f32::from_bits(key.width_bits)
+            };
+            if offered >= available_width && shaped.width <= available_width {
+                let mut hit = shaped.clone();
+                if hit.width > available_width {
+                    hit.width = available_width;
+                }
+                return Some(hit);
+            }
+        }
+        None
     }
 
     fn shape_uncached(
@@ -383,22 +462,40 @@ mod tests {
         let b = e.shape("cache me", TextStyle::default(), TextAlign::Start, 200.0);
         assert_eq!(a, b);
         assert_eq!(e.shaping_runs(), 1, "second shape must be a cache hit");
-        // A different available width is a different key: one more run.
-        let _ = e.shape("cache me", TextStyle::default(), TextAlign::Start, 100.0);
-        assert_eq!(e.shaping_runs(), 2);
+        // M8.1 offer replay: "cache me" is one unwrapped line, so
+        // its glyphs are identical at any offer that fits — a
+        // different width must NOT cost a run. (Pre-M8.1 this was
+        // pinned as a reshape; the keyed-list append acceptance
+        // requires the replay: a list that grows wider must not
+        // re-shape untouched rows.)
+        let c = e.shape("cache me", TextStyle::default(), TextAlign::Start, 100.0);
+        assert_eq!(c, a, "single-line shape replays byte-identical");
+        assert_eq!(e.shaping_runs(), 1, "offer replay is not a shaping run");
+        // Wrapped text is width-sensitive: a narrower offer than
+        // any cached shape fits still reshapes (different lines).
+        let wrapped = "the quick brown fox jumps over the lazy dog";
+        let wide = e.shape(wrapped, TextStyle::default(), TextAlign::Start, 600.0);
+        assert_eq!(wide.lines, 1);
+        let narrow = e.shape(wrapped, TextStyle::default(), TextAlign::Start, 120.0);
+        assert!(narrow.lines > 1, "narrow offer wraps: {}", narrow.lines);
+        assert_eq!(e.shaping_runs(), 3, "wrap-changing offer reshapes");
         let other = TextEngine::new();
         assert_eq!(other.shaping_runs(), 0, "counters are per-instance");
     }
 
     #[test]
     fn shaping_cache_stays_bounded() {
-        // M3.1 item 1: a drag-resize mints a new width key per pixel;
-        // the cache must never exceed its bound, and the most recent
-        // entries must survive (LRU, not FIFO).
+        // M3.1 item 1: a drag-resize mints a new width key per pixel
+        // for *wrapped* text; the cache must never exceed its
+        // bound, and the most recent entries must survive (LRU,
+        // not FIFO). (Single-line texts replay across offers
+        // without minting entries at all — the common drag
+        // case — so the probe text wraps at every width here.)
         let mut e = TextEngine::with_capacity(16);
+        let probe = "the quick brown fox jumps over the lazy dog again and again";
         for w in 0..200 {
             let _ = e.shape(
-                "bounded cache probe",
+                probe,
                 TextStyle::default(),
                 TextAlign::Start,
                 100.0 + w as f32,
@@ -409,23 +506,17 @@ mod tests {
                 e.cache_len()
             );
         }
-        assert_eq!(e.shaping_runs(), 200);
-        // Most recent width is still cached \u2014 no reshape.
-        let _ = e.shape(
-            "bounded cache probe",
-            TextStyle::default(),
-            TextAlign::Start,
-            299.0,
-        );
-        assert_eq!(e.shaping_runs(), 200, "LRU must retain the newest entry");
-        // The oldest width was evicted \u2014 reshaping it costs a run.
-        let _ = e.shape(
-            "bounded cache probe",
-            TextStyle::default(),
-            TextAlign::Start,
-            100.0,
-        );
-        assert_eq!(e.shaping_runs(), 201);
+        let runs = e.shaping_runs();
+        assert!(runs > 16, "wrapped probes must mint entries: {runs}");
+        assert!(e.cache_len() <= 16, "bound holds: {}", e.cache_len());
+        // Most recent width is still cached — no reshape.
+        let _ = e.shape(probe, TextStyle::default(), TextAlign::Start, 299.0);
+        assert_eq!(e.shaping_runs(), runs, "LRU must retain the newest entry");
+        // The oldest width was evicted — and no cached shape
+        // fits it (every survivor was shaped narrower, so its
+        // glyphs exceed the offer) — reshaping costs a run.
+        let _ = e.shape(probe, TextStyle::default(), TextAlign::Start, 100.0);
+        assert_eq!(e.shaping_runs(), runs + 1);
     }
 
     #[test]
