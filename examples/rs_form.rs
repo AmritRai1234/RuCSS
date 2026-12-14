@@ -26,6 +26,7 @@ use rs::platform::Session;
 use rs::prelude::*;
 
 component! {
+    Counter
     state count = 0;
     view {
         box.card {
@@ -123,7 +124,7 @@ fn main() {
 
     // Text field two-way binding (typing writes the signal).
     let name = Signal::new("type here".to_string());
-    pipe.bind_field(field, name.clone());
+    pipe.bind_field(field, name);
 
     // Handlers run inside ONE reactive batch per event phase
     // (input.rs bubble) — the signal write flushes at frame().
@@ -134,7 +135,7 @@ fn main() {
     pipe.input.borrow_mut().on_click(btn2, |_ev| {
         eprintln!("rs-form: disabled button fired (bug)");
     });
-    let n = name.clone();
+    let n = name;
     pipe.input.borrow_mut().on_input(field, move |ev| {
         let _ = ev;
         eprintln!("rs-form: field now {:?}", n.peek());
@@ -151,5 +152,5 @@ fn main() {
     eprintln!(
         "RuSS M6: rs-form — hover/press/focus/caret via Pipeline+Session (real component! lands at M8)."
     );
-    rs::run_interactive(Count, session);
+    rs::run_interactive(Counter, session);
 }

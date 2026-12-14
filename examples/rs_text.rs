@@ -108,6 +108,7 @@ fn main() {
         "RuSS M3: rs-text — bundled Inter (OFL), cosmic-text measure+paint, physical-size glyph atlas. component! real impl is M8."
     );
     rs::prelude::component! {
+    Counter
         state count = 0;
         view { box.card { text { count } } }
         style { .card { display: block; } }
