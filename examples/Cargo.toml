@@ -41,3 +41,7 @@ path = "rs_form.rs"
 [[example]]
 name = "rs-motion"
 path = "rs_motion.rs"
+
+[[example]]
+name = "rs-todo"
+path = "rs_todo.rs"
