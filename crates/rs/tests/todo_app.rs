@@ -66,21 +66,22 @@ component! {
     }
     style {
         .card { display: flex; flex-direction: column; gap: 12px; padding: 20px;
-                width: 420px; background: #14151f; color: #e5e7eb; }
+                width: 560px; background: #14151f; color: #e5e7eb; }
         .title { font-size: 22px; color: #ffffff; }
         .row { display: flex; flex-direction: row; gap: 8px; }
         .field { background: #1e1f2e; color: #ffffff; padding: 8px;
-                 cursor: text; border-color: #2e2f45; border-width: 1px; }
+                 cursor: text; border-color: #2e2f45; border-width: 1px;
+                 flex-grow: 1; flex-shrink: 1; min-width: 0px; }
         .add { background: #4f46e5; color: #ffffff; padding: 8px 14px;
-               cursor: pointer; }
+               cursor: pointer; flex-shrink: 0; }
         .empty { color: #8b8fa3; font-size: 13px; padding: 8px; }
         .item { display: flex; flex-direction: row; gap: 8px; padding: 8px;
                 background: #1e1f2e; }
         .item.done { color: #71717a; }
         .check { background: transparent; color: #a5b4fc; padding: 2px 8px;
-                 cursor: pointer; }
+                 cursor: pointer; flex-shrink: 0; }
         .del { background: transparent; color: #f87171; padding: 2px 8px;
-               cursor: pointer; }
+               cursor: pointer; flex-shrink: 0; }
     }
 }
 
@@ -215,6 +216,41 @@ fn todo_app_end_to_end_headless() {
     assert!(
         texts.iter().any(|t| t.contains("Nothing here yet")),
         "empty state back after delete: {texts:?}"
+    );
+    drop(mounted);
+}
+
+/// Regression: the field used to collapse to 18px (padding only)
+/// because an empty input has zero intrinsic width and `.field`
+/// had no grow/width. It must now fill the row beside Add.
+#[test]
+fn layout_input_fills_row_not_smoshed() {
+    let _guard = rs::reactive::install_runtime();
+    rs::reactive::set_defer_flush(false);
+    let mut pipe = empty_pipe();
+    let mounted = {
+        let mut ctx = pipe.mount_ctx(Default::default());
+        TodoApp::mount(&mut ctx, None)
+    };
+    let root = mounted.root.expect("root");
+    pipe.frame((960.0, 600.0));
+
+    let (_cx, _cy, card_w, _ch) = pipe.rect_of(root);
+    assert!(card_w >= 500.0, "card width {card_w} (smoshed card?)");
+
+    let card_kids = children_of(&pipe, root);
+    let row_kids = children_of(&pipe, card_kids[1]);
+    let (input_id, add_id) = (row_kids[0], row_kids[1]);
+    let (ix, _iy, iw, ih) = pipe.rect_of(input_id);
+    let (_ax, _ay, aw, _ah) = pipe.rect_of(add_id);
+    assert!(iw > 180.0, "input width {iw} (was 18px collapsed)");
+    assert!(ih >= 30.0, "input height {ih}");
+    assert!(aw >= 40.0, "Add button width {aw}");
+    assert!(
+        ix + iw <= _cx + card_w,
+        "input right edge {} past card right edge {}",
+        ix + iw,
+        _cx + card_w
     );
     drop(mounted);
 }

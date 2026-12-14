@@ -1914,3 +1914,22 @@ empty state returns). Note: `for` rows mount as direct children
 of the surrounding element (the fragment contributes no wrapper
 node beyond row roots) — tests must find rows by content, not by
 fixed child index.
+
+### M8.3 follow-up — rs-todo layout fix ("very smoshed")
+
+User reported the rs-todo UI looked squashed. Headless rect probe
+at 960x600 showed the cause exactly: `input.field` was **18x37px**
+(just padding+border) beside a 59px Add button, inside a fixed
+420px card in a 960x600 window. An empty input's intrinsic width
+is 0 (its auto-created text child is empty) and `.field` had no
+width/grow, so Taffy sized it to content only.
+
+Fix (CSS only, both `examples/rs_todo.rs` and the mirrored
+component in `crates/rs/tests/todo_app.rs`): `.field` gets
+`flex-grow: 1; flex-shrink: 1; min-width: 0px` so it fills the
+row remainder; `.add`/`.check`/`.del` get `flex-shrink: 0` so
+buttons never get crushed; `.card` widens 420px -> 560px.
+Regression test `layout_input_fills_row_not_smoshed` asserts
+card >= 500px and input width > 180px at a 960x600 frame
+(previously 18px). Lesson: in this engine an `<input>` needs an
+explicit grow/width — it will not stretch on its own.

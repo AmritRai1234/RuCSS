@@ -64,14 +64,15 @@ component! {
     }
     style {
         .card { display: flex; flex-direction: column; gap: 12px; padding: 20px;
-                width: 420px; background: #14151f; color: #e5e7eb; }
+                width: 560px; background: #14151f; color: #e5e7eb; }
         .title { font-size: 22px; color: #ffffff; }
         .row { display: flex; flex-direction: row; gap: 8px; }
         .field { background: #1e1f2e; color: #ffffff; padding: 8px;
-                 cursor: text; border-color: #2e2f45; border-width: 1px; }
+                 cursor: text; border-color: #2e2f45; border-width: 1px;
+                 flex-grow: 1; flex-shrink: 1; min-width: 0px; }
         .field:focus { border-color: #f59e0b; border-width: 2px; }
         .add { background: #4f46e5; color: #ffffff; padding: 8px 14px;
-               cursor: pointer; }
+               cursor: pointer; flex-shrink: 0; }
         .add:hover { background: #6366f1; }
         .add:active { background: #3730a3; }
         .empty { color: #8b8fa3; font-size: 13px; padding: 8px; }
@@ -79,9 +80,9 @@ component! {
                 background: #1e1f2e; }
         .item.done { color: #71717a; }
         .check { background: transparent; color: #a5b4fc; padding: 2px 8px;
-                 cursor: pointer; }
+                 cursor: pointer; flex-shrink: 0; }
         .del { background: transparent; color: #f87171; padding: 2px 8px;
-               cursor: pointer; }
+               cursor: pointer; flex-shrink: 0; }
     }
 }
 
