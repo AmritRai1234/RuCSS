@@ -1090,3 +1090,582 @@ dirty); zero-duration reduced-motion recordings sampled the
 START frame (`progress_at` now returns end_progress for
 duration 0); structural sync queue resurrecting removed
 nodes' animations.
+
+## M8 — design note (`component!` macro), FOR REVIEW before any macro code
+
+Written 2026-12-13 from the M8 brief. **No macro code and no crate split
+until this note is approved.** M7 follow-ups are folded in (§12).
+
+### 0. Toolchain probes (verified, not assumed)
+
+- `rustc 1.99.0-nightly (969b803cb 2026-08-09)`, stable `1.98.1` also
+  installed; CI (`.github/workflows/ci.yml`) pins **stable** in all
+  three jobs. Anything M8 relies on must work on stable.
+- `proc_macro::Span::call_site().file()` → `String`: **works on stable
+  and nightly** (probe macro printed `SPANFILE=src/main.rs line=1
+  col=12` under both). Returns the path as rustc sees it (workspace-
+  relative in cargo builds).
+- `proc_macro2::Span::byte_range()` (needs `span-locations` feature,
+  not currently in the workspace dep): **nightly-only in practice** —
+  stable returns `0..0` silently (probe). So dev metadata must NOT be
+  built on byte ranges alone. Decision: record `(file, start_line,
+  start_col, end_line, end_col)` per block via `Span::start()/end()`
+  (available on stable with `span-locations`); M9 re-reads the file
+  and slices by line/col. Add `span-locations` to the `proc-macro2`
+  dep **in `rs-macro` only** (feature unification handles the rest).
+- `syn::ext::IdentExt::parse_any`: parses `box` fine on stable
+  (probe: `parse_any=Ok("box")`). Tags use `parse_any`;
+  `if`/`for`/`else` are peeked and handled as control flow first.
+- `syn 2.0.119` workspace features are `["full", "parsing"]` — enough
+  for the custom `Parse` impl. `rs-macro` already deps syn/quote/
+  proc-macro2 and already declares a `hot-reload` feature (§7 hook).
+- lightningcss `=1.0.0-alpha.72` AST (probe): `CssRuleList(pub Vec)`,
+  `StyleRule.selectors: SelectorList(pub Vec<Selector>)`,
+  `Selector::iter()` / `iter_raw_match_order()`, `From<Vec<Component>>`
+  for `Selector`, `specificity()`. Scoping (§5) clones a selector's
+  components, inserts `Component::Class(scope)`, rebuilds via `From`.
+- Network fetch works in this environment: `trybuild 1.0.127`,
+  `insta 1.49.0` downloaded clean; will be pinned in `Cargo.lock`.
+  (Workspace comment says builds should work offline for existing
+  deps; the two new dev-deps are the only additions, CI fetches them.)
+
+### 1. Component naming — DECISION FOR APPROVAL (D1)
+
+**Recommendation: the header name is mandatory.** `component! Counter
+{ ... }`. Absent name → `syn::Error` at the macro call span:
+"component! needs a name, e.g. `component! Counter { ... }`".
+
+Tradeoff recorded:
+
+- Spec §3 explicitly sanctions picking one approach ("The component
+  name comes from an optional header …, or from the enclosing module
+  or file name. Pick one approach and document it.").
+- Inference via `Span::file()` stem makes the §3 example compile
+  *unchanged* only in a file named `counter.rs` — which breaks the
+  `rs*` naming rule for examples (`rs-counter.rs` → `RsCounter` ≠
+  `Counter`), makes renaming a file a breaking API change, and makes
+  **two components in one file impossible** — which M8 acceptance
+  itself needs (the `.card`/`.primary` conflict test).
+- Path form from `Span::file()` varies by invocation (relative vs
+  absolute), so inferred names are less stable than they look.
+- Cost of mandatory: the §3 example gains one word (`Counter`).
+  `rs::run(Counter)` is unchanged. This is the **one allowed
+  difference**, documented in README and here.
+
+`Span::file()` is still used: scope-id derivation (§5) and dev
+metadata (§7 use the file path, not the name alone).
+
+### 2. M8.0 crate split (own tagged commit `m8.0`, gates green, tests unchanged)
+
+New crate **`crates/rs-runtime`** (name per `rs*` rule). It moves
+**verbatim** from `rs-layout`: `node`, `input`, `pipeline`, `paint`,
+`anim`, `tree`, `restyle`, `cascade`, `selector_match`, `layout`, and
+the `Rect` type. Deps: `rs-reactive`, `rs-style`, `rs-render`
+(`Counters`, `Affine2`, `TextEngine`), blank `taffy`,
+`unicode-segmentation` — moved with the code. This is the crate that
+owns tree + pipeline + holes + animations.
+
+`rs-layout` becomes a **shim** (DECISION D2): its `lib.rs` is
+`pub use rs_runtime::*;` plus a doc comment. Rationale: every
+existing import (`rs_layout::Pipeline`, `rs_layout::input::…`) and
+every test file under `crates/rs-layout/tests/` stays byte-identical;
+`cargo test -p rs-layout` keeps meaning "the integration suite".
+Deleting the shim would force import-path churn in ~7 test files and
+all examples for no behavioural gain. The shim carries no logic and
+can be deleted later without ceremony.
+
+`crates/rs/src/lib.rs` re-exports `pub use rs_runtime as runtime;`
+(keeps `pub use rs_layout as layout;` for compat). `rs-platform`
+keeps depending on `rs-layout` (shim) — unchanged file. CI steps
+naming `rs-layout` keep working; M8 adds explicit release-bench steps
+by new crate name where needed (§12).
+
+M8.0 is **pure moves**: no behaviour changes, no `Rc<RefCell>` wraps.
+Interior-mutability changes the template builder needs (§3) land in
+M8.1, after the `m8.0` tag, so a split regression is distinguishable
+from a builder regression.
+
+### 3. Runtime template/hole API (the small surface generated code targets)
+
+```rust
+// rs-runtime::template
+pub struct Template {
+    pub root: TemplateNode,
+    pub style: &'static str,        // raw CSS text from the macro
+    pub scope_id: &'static str,     // "rs-Counter-<16 hex>"
+    #[cfg(feature = "hot-reload")]
+    pub dev: Option<DevMeta>,       // §7; absent in release builds
+}
+
+pub enum TemplateNode {
+    Element(ElementTpl),
+    Text(TextTpl),
+    If { id: usize },               // indexes HoleSet.ifs / if_conds
+    For { id: usize },              // indexes HoleSet.fors
+    Component { id: usize },        // indexes HoleSet.components
+    Children,                       // the children slot (§6)
+}
+
+pub struct ElementTpl {
+    pub tag: &'static str,                       // box/text/button/…
+    pub id: Option<&'static str>,                // #name sugar only
+    pub classes: &'static [&'static str],        // static .classes
+    pub cond_classes: Vec<(&'static str, usize)>,// .name(cond) → HoleSet.cond_classes
+    pub class_hole: Option<usize>,               // class(expr) full list
+    pub attrs: Vec<AttrTpl>,                     // name=value(expr)/"lit"
+    pub events: Vec<(&'static str, usize)>,      // "click" → HoleSet.events
+    pub children: Vec<TemplateNode>,
+}
+pub enum AttrVal { Static(&'static str), Hole(usize) }  // HoleSet.attrs
+pub struct TextTpl { pub hole: Option<usize>, pub literal: &'static str }
+
+pub struct HoleSet {
+    pub texts: Vec<Rc<dyn Fn() -> String>>,
+    pub cond_classes: Vec<Rc<dyn Fn() -> bool>>,
+    pub class_lists: Vec<Rc<dyn Fn() -> Vec<String>>>,
+    pub attrs: Vec<Rc<dyn Fn() -> String>>,
+    pub events: Vec<Rc<dyn Fn(&mut Event)>>,
+    pub if_conds: Vec<Rc<dyn Fn() -> bool>>,
+    pub ifs: Vec<Rc<dyn Fn(&mut MountCtx, Option<NodeId>) -> Mounted>>,
+    pub fors: Vec<Rc<dyn Fn(&mut MountCtx, Option<NodeId>) -> Mounted>>,
+    pub components: Vec<Rc<dyn Fn(&mut MountCtx, Option<NodeId>) -> Mounted>>,
+}
+```
+
+Indexing is **per-kind** (DECISION D3; §7's example numbering is
+illustrative — heterogeneous closures cannot share one typed array
+without an enum-of-closures, which buys nothing). Numbering is
+deterministic and documented; one pre-order walk assigns ids:
+
+1. Visiting an element: attributes in source order, then
+   `.cond(cond)` classes in source order, then `class(expr)`, then
+   event handlers in source order, then children recursively.
+2. `text {}` hole at visit. `if`: cond id at visit, then the
+   then-branch walk, then the else-branch walk (branch-internal holes
+   continue the same per-kind counters; closures are created once by
+   the root mount, effects only when a branch actually mounts).
+3. `for`: list id at visit, then the row-template walk.
+4. Component use: prop expressions are **not holes** (evaluated once
+   at mount; signal props stay reactive through their handles), then
+   the children fragment walk continues the parent's counters.
+
+Insta snapshots of expansions (§9) pin this order in review.
+
+`MountCtx` is the builder's context — all `Rc` handles, `Clone`:
+
+```rust
+pub struct MountCtx {
+    arena: Rc<RefCell<NodeArena>>,          // already shared (M5 sinks)
+    input: Rc<RefCell<InputDispatcher>>,     // M8.1: wrapped (was a plain field)
+    holes: Rc<HoleSet>,
+    text_sink: Rc<RefCell<HashSet<NodeId>>>, // existing M6.1 sink
+    restyle_needed: Rc<Cell<bool>>,          // existing sink pattern
+    structural: Rc<Cell<bool>>,              // NEW sink, merged by frame()
+    scope_class: &'static str,               // current; swapped for children
+    parent_scope_class: Option<&'static str>,// child-root rule (§5)
+}
+impl MountCtx {
+    pub fn mount(&mut self, tpl: &Template, parent: Option<NodeId>) -> Mounted;
+    pub fn mount_fragment(&mut self, nodes: &[TemplateNode], parent: NodeId) -> Vec<NodeId>;
+    pub fn with_scope_class<R>(&mut self, cls: &'static str, f: impl FnOnce(&mut Self) -> R) -> R;
+}
+pub struct Mounted { pub root: NodeId, /* scope + hole-set keep-alive */ }
+impl Mounted { pub fn dispose(self); }  // scope dispose + arena.remove + sinks
+```
+
+Pipeline integration: `Pipeline::mount_component(&mut self, tpl,
+holes) -> Mounted` builds the `MountCtx` from pipeline internals.
+Mounts during normal setup have `&mut Pipeline`; mounts inside
+effects (if/for re-evaluation during `frame()` flush) use cloned
+`MountCtx` handles — the M5 three-phase driver already runs effects
+borrow-free, and `bind_text` proves effects can mutate the arena
+through the `Rc`. `frame()` merges the structural sink next to the
+existing text/restyle sinks.
+
+Two `rs-reactive` additions (with unit tests, M8.1): `ScopeGuard`
+currently has no re-entry API. Branch/row re-mounts need
+`enter()`/`leave()` (set/restore `current_scope`) so effects created
+on re-mount register to the fresh branch scope, while disposal stays
+synchronous (the leak tests count subscriptions immediately).
+
+Unmount semantics: scope disposed **synchronously**
+(subscriptions gone at once — that is what the leak counts assert),
+arena subtree removed + structural sink set; animation cancellation
+happens through the existing next-frame `retain_alive` prune, and
+the tests assert `live_animations() == 0` after one settling frame.
+Stale input-handler entries for dead `NodeId`s are unreachable by hit
+testing; handler-map pruning lands next to the anim prune if missing.
+
+`Component` trait grows a `mount` method (generated impls only);
+`rs::run(Counter)` builds an empty pipeline, mounts, and hands
+`Session { pipeline, mounted }` to the platform. `Session::new`
+keeps its signature (hand-built path), gaining a `mounted: Vec<Mounted>`
+field defaulting to empty, so pre-port examples still compile.
+Generated paths are `::rs::runtime::…` / `::rs::reactive::…` — user
+code never names `rs-runtime` directly, and `rs-macro` depends on
+none of the runtime crates (tokens only).
+
+### 4. DSL grammar
+
+Blocks: `props`, `state`, `memo`, `fn`, `view`, `style` (unknown →
+error). Order flexible; `view` required, `style` optional (empty =
+no rules). `props`/`state`/`memo`/`fn` names share one namespace —
+duplicates are a macro error.
+
+- `state name = expr;` → `Signal::new(expr)`, evaluated once at
+  mount (may read earlier signals with `.get()`).
+- `memo name = expr;` → `Memo::new(move || expr)`.
+- `fn name(sig) -> T { body }` → generated as an `Rc`-wrapped closure
+  local (DECISION D5: a real `fn` item cannot capture mount locals).
+  Holes shadow-clone referenced state/memo/helper/prop idents:
+  generated per hole, `{ let count = count.clone(); Rc::new(move ||
+  …original tokens…) }`. User tokens and spans are **untouched**, so
+  type errors point at the written expression. `Signal<T>`/handles
+  are `Clone`; helper closures are `Rc` (cheap clone, callable).
+- `text { expr }` / `text { "lit" }`; a bare string literal as a child
+  is a static text node (§7's `"Add"`). Non-literal expr anywhere
+  else (text, attr value, `class(expr)`) is a hole → `expr.to_string()`.
+- Tags: `box`, `text`, `button`, `input`, `image`, `scroll` (spec
+  §3), parsed with `parse_any`. Capitalised ident = component use.
+  Anything else → unknown-tag error listing the builtins.
+  `image`/`scroll` are semantic elements in v1 (no bitmap paint, no
+  scrolling — deferred.md already covers scroll; image likewise).
+- Element tail: `.class`, `.cond_class(expr)` (DECISION: **the**
+  conditional-class form; generated `move || -> bool { expr }`, final
+  class list = static ∪ active conds ∪ `class(expr)` ∪ scope class),
+  `#id`, then call-like attrs in any order: `on_click(closure)`
+  (handlers: `on_pointer_move/press/release`, `on_click`, `on_key`,
+  `on_input`; closure may be `|| …` or `|ev| …` — adapted to
+  `Fn(&mut Event)`, non-closure → error), `value(expr)` on `input`
+  = two-way `bind_field` (expr evaluated once at mount; builder
+  auto-creates the field's text child), other `name(expr)` = attr
+  hole, `name("lit")` = static attr. Dynamic `id(expr)` is rejected
+  v1 (id is template-static; use `#name` or classes).
+- `if expr { … } else { … }` (`else` optional). Condition parsed to
+  the block brace (struct-literal-free parse; parenthesised
+  conditions always work).
+- `for item in expr { … }` and `for item in expr key keyexpr { … }`
+  (DECISION D7, §6). Index keys when `key` omitted.
+- Component use: `Card(title: "Hi", count: sig) { …children… }`.
+  Missing prop field → ordinary Rust struct-literal error at the
+  call span. `children` as a bare view node is the slot.
+
+### 5. Scoped styles (runtime-side, in `rs-style`)
+
+Macro emits raw CSS text + scope id only. At mount,
+`Pipeline::add_scoped_styles(css, scope_id, filename, line_offset)`
+calls (new, in `rs-style` next to the parser) `scope_stylesheet` →
+`parse_stylesheet` then, per rule/selector: clone components, insert
+`Component::Class(scope_class)` at the end of **every compound**
+(before each `Component::Combinator` and at the end), rebuild via
+`From<Vec<Component>>` so specificity recomputes. `:not(...)`/
+`:is(...)` interiors are **not** descended into (matches CSS
+scoping; the scope requirement applies to the compound carrying the
+pseudo). Universal `*` becomes `*.scope`. Lists were already split
+per-selector at M2.1. Specificity rises by `(0,1,0)` per compound —
+documented; scoped selectors are disjoint across components, so
+order between them never decides anything.
+
+Effective rules invariant: `Pipeline` stores global rules separately
+from per-scope rule sets (registration order preserved); the flat
+rule vec is rebuilt only on mount/reload. `reload_styles` (M4 hot
+path) replaces globals and keeps scoped sets;
+`reload_scoped(scope_id, css)` is the M9 seam.
+
+Every element a template creates gets the scope class. A nested
+component's **root** element additionally gets the parent scope
+class (DECISION D6, Vue-style: parents may style a child's root,
+never its internals). The `children` fragment mounts under the
+**parent's** scope class (creator owns styling), via
+`with_scope_class` in the generated children closure.
+
+Scope id: FNV-1a-64 over `file_path + '\n' + Name`, formatted
+`rs-<lowername>-<16 hex>`. Deterministic across builds (no
+`RandomState`); unique per (file, name) — same-file duplicate names
+already collide as generated structs. Renaming a file changes the id
+(documented; M9 state keys are `(id, state name)`).
+
+Tests: combinators (` `, `>`, `+`, `~`), `:hover`/`:active` end
+compounds, `:not()` interior untouched, lists, `*`, type+class+pseudo,
+specificity values — plus end-to-end computed-style + pixel probe.
+
+DECISION D4 (style text): primary extraction slices the **source
+file** at expansion (read via `Span::file()`, slice by line/col) —
+preserves newlines/comments, so warning line-mapping is exact.
+Fallback if the read fails: `TokenStream::to_string()` (valid CSS,
+line mapping degrades). Warning/rule lines get `+ (style_block_start_line - 1)`.
+
+### 6. `if` / `for` semantics
+
+**if:** builder mounts the taken branch in a fresh scope and records
+its child index. The condition effect re-evaluates on signal change:
+dispose scope → `arena.remove(root)` → mount other branch in a new
+scope at the clamped recorded index. Sibling order preserved (test
+with a following sibling). No layout during the effect itself; the
+structural sink makes the same `frame()` lay out once.
+
+**for:** a driver effect owns `Vec<Row { key, mounted }>`. Each
+evaluation: read list → compute keys → reuse/mount/dispose → fix
+arena order with `insert_child`/`reparent` → structural sink.
+Keyed: matched key reuses the row mount (per-row state and scope
+survive moves); the factory is **not** re-run for an existing key —
+item values are captured at row mount, so rows update through
+signals inside item fields (the `rs-todo` pattern:
+`Todo { id, title: Signal<String>, done: Signal<bool> }`, `Clone`).
+Same-key replacement with different non-signal fields is stale until
+unmount — documented caveat. Unkeyed: reuse by index; if the item at
+that index changed (`PartialEq`), dispose + remount (state resets —
+the documented index-key caveat). Duplicate keys: first matches,
+later duplicates always mount fresh (no panic inside a flush).
+Empty list disposes all rows. Items must be `Clone` (keyed) /
+`Clone + PartialEq` (unkeyed). Row mount = row scope + row factory,
+both generated; the driver itself is generic runtime code erased
+once into `HoleSet.fors` at the macro boundary.
+
+### 7. Props, children, dev metadata
+
+Props block (DECISION D8 — spec §3 shows only the use side):
+`props { title: String, count: Signal<i32> }` → generated
+`pub struct NameProps { pub title: String, … }`; no defaults in v1.
+Use site builds it as a struct literal and calls
+`Name::mount_component(ctx, parent, props, children_closure)`.
+Signal props are handles; a parent `Signal` passed down subscribes
+the child's holes directly (acceptance test: parent write → child
+text reshapes exactly once). `children` slot: bare `children` node;
+used at most once (twice = macro error), absent slot ⇒ children not
+mounted, absent children ⇒ slot mounts nothing. Both documented.
+
+Dev metadata: `rs`'s `hot-reload` feature forwards to `rs-macro`,
+`rs-runtime`, and `rs-dev` (single switch). Macro emits `dev:
+Some(DevMeta{…})` only under its feature; `Template.dev` exists only
+under `rs-runtime`'s — mismatched direct-dependency feature sets are
+a compile error, documented. Release: no field, no path strings.
+M9's actual swap is out of scope. Verification at close-out:
+existing `cargo tree -p rs` notify gate + hot-feature tree +
+`strings` on a release example binary (no `src/rs-…` paths) + size
+comparison recorded in the M8 report.
+
+### 8. Examples port inventory
+
+All six hand-built examples become `component!` apps (manual
+`Pipeline`/`Session` only where the demo is *about* that seam):
+`rs-window` (M0 stub) → minimal component shell answered by
+`rs::run(Counter)`; `rs-card`, `rs-layout`, `rs-text` (currently
+SceneFn/snapshot demos) → component apps preserving their visual
+subject on the pipeline path; `rs-form` → component with
+`value(draft)` + handlers; `rs-motion` → component (transitions/
+keyframes unchanged); `rs-hot` → component + watcher driving
+`reload_styles` for globals (scoped sets survive; M9 owns component
+swap). New **`rs-todo`**: `Signal<String>` draft + `value(draft)` +
+add-button handler clearing the draft, `for todo in todos key
+todo.id` rows with `Signal<bool>` done-toggle class via
+`.done(todo.done.get())`-style cond hole… (cond exprs read signals —
+tracking is automatic), and an `if` empty-state. The hand-built
+arena API remains the internal layer (runtime + tests), per brief.
+
+### 9. Test plan
+
+- **trybuild** (`crates/rs-macro/tests/`, exact `.stderr` pinned):
+  unknown tag (`div`), unknown block (`styles {}`), missing brace
+  (unclosed `view` → syn's EOF message, pinned), duplicate `state`
+  name (message carries first-declaration line), handler not a
+  closure, unclosed `style` block (our error: manual depth scan);
+  bonus: missing component name, dynamic `id(expr)`, duplicate
+  `children` slot.
+- **insta snapshots** (`rs-macro` dev-dep): expansion of Counter and
+  of an if/for/props example; `INSTA_UPDATE=never` in CI.
+- **Counter acceptance** (headless pipeline): click →
+  `signal_writes +1, effect_runs +1, shaping +1, layout_passes +1
+  (visited 2), fragments +1, frames +1`; same-value write → all
+  deltas 0. Identical numbers to the hand-built M5 test.
+- **Scoped conflict:** two components, both `.card`/`.primary` with
+  conflicting backgrounds → computed-style asserts differ + pixel
+  probe (`HeadlessRenderer`, Software) matches each colour.
+- **Leaks:** `if` toggled 100× and list grow/shrink → after settle,
+  `live_subscriptions`, live-node count (preorder from root), and
+  `live_animations()` all at baseline.
+- **Keyed list:** 1,000 items; append 1 → factory counter `+1`,
+  existing row `NodeId`s unchanged, shaping delta 0; reverse →
+  same ids, arena order reversed, shaping delta 0, factory `+0`.
+- **Props:** parent signal → child updates; cond-class end-to-end.
+- **CI:** workspace tests (includes swap fuzz both modes, 20×300 —
+  already in `persistent_tree.rs`, runs under the workspace step),
+  trybuild included, plus new explicit release steps: scaling
+  bench, animation bench, text bench (§12); Windows/macOS example
+  builds already compile `rs-todo` automatically.
+
+### 10. Honest tooling limits / docs
+
+README gains: rust-analyzer does not autocomplete inside `view`
+(the DSL is not Rust), but hole expressions are real `syn::Expr`, so
+type errors, go-to-def on idents, and elisp-level diagnostics still
+work. `deferred.md`/`decisions.md` updated per §12; spec §3
+difference (mandatory name) noted where the example is quoted.
+
+### 11. Phasing
+
+1. **M8.0** — crate split only (§2), tag `m8.0`.
+2. **M8.1** — template/holes builder, `MountCtx`, input
+   interior-wrap, reactive `enter`/`leave`, `scope_stylesheet` +
+   scoped-rule storage; runtime-level tests with hand-built
+   templates.
+3. **M8.2** — `rs-macro` parser/codegen, trybuild, insta.
+4. **M8.3** — acceptance tests, example ports, `rs-todo`, text
+   bench, reduced-motion `Session` API, docs.
+5. Close-out gates both feature configs, release benches, tree/
+   strings checks, tag `m8`.
+
+### 12. M7 follow-ups folded in
+
+1. **Text bench:** `#[ignore]` release test — 1,000 animated nodes
+   each with a text run; reports frame ms + glyph bytes re-uploaded
+   (needs `counters.note_upload` in the text present path — small
+   `rs-render` change, M8.3). Glyph instancing scheduled pre-M10 in
+   `deferred.md` (new item added in M8.3; UI kit is mostly text).
+2. **Reduced motion:** `Pipeline::set_reduced_motion` is already
+   `pub`; add `Session::set_reduced_motion(&mut self, on)` so apps
+   reach it without touching pipeline internals. `deferred.md`
+   gains the read-OS-preference-per-platform item (winit 0.30 has
+   no API — verified by grep at M7).
+3. **Keyframe % resize wording:** already present in
+   `deferred.md` ("a resize mid-animation does not re-resolve") —
+   verified; no change needed beyond keeping it.
+4. **Swap fuzz in CI:** already runs both modes via the workspace
+   test step; M8 keeps it and the release benches green (§9).
+
+### 13. Decisions needing approval (summary)
+
+- **D1** Mandatory component name in the header (one-word §3 diff).
+- **D2** `rs-layout` kept as a re-export shim so tests are byte-identical.
+- **D3** Per-kind hole numbering (deterministic pre-order), not one
+  unified numbering.
+- **D4** Style text sliced from source file at expansion (fallback:
+  token string).
+- **D5** `fn` helpers generated as `Rc` closures, not real fns.
+- **D6** Child root element also carries the parent scope class;
+  `children` fragment carries the parent's scope.
+- **D7** `for … key expr` syntax; keyed rows capture items at mount
+  (update via signals inside items); index fallback remounts on change.
+- **D8** `props { … }` declaration block (spec shows use side only).
+- **D9** Both `.cond(expr)` classes and a full-list `class(expr)`
+  hole (union semantics) — or defer the latter? Recommend include.
+- **D10** `image`/`scroll` tags are semantic-only in v1.
+
+### Amendments on review (2026-12-13, reviewer)
+
+- **D1 corrected (reviewer catch):** `component! Counter { … }` is
+  invalid Rust — an invocation must be `name!` then a delimiter, so
+  the name goes **inside** the braces as the first token:
+  `component! { Counter  state count = 0; view { … } style { … } }`.
+  Name mandatory; two components per file works; trybuild "missing
+  name" case targets this form. (Owner to confirm the form.)
+- **Span probe (reviewer asked; ran 2026-12-13, real expansion, both
+  toolchains):** stable `Span::start()/end()` return **real**
+  positions (line 3, col 4 — 1-based line, 0-based column) on stable
+  1.98.1 *and* nightly; only `byte_range()` is `0..0` on stable.
+  D4 line/col slicing from the source file therefore works on
+  stable; dev metadata keeps (file, line/col ranges) but also stores
+  `(file, component_name)` as the primary key, because M9's
+  re-read + `syn::parse_file` outside a macro is the robust path.
+  Scope-id hash input normalizes path separators (`/` everywhere)
+  before hashing. Warnings pre-M9: "component Counter, style block,
+  line N in file" (exact, thanks to real line numbers) — no
+  degradation needed.
+- **D5 corrected:** **no token scanning for identifier cloning.**
+  State/memo handles are `Copy`, so hole closures capture them by
+  value in the `move` closure; nothing is cloned from token
+  analysis. Inline format args (`format!("{count} items")`) work
+  because the tokens pass through verbatim. Only non-`Copy` values
+  (props handles, `Rc` helpers) are captured, by construction, not
+  by scanning. Tests: inline format args; handler shadowing a state
+  name with its own parameter.
+- **D8 resolved — preferred fix adopted:** every prop is a read-only
+  reactive handle. The macro wraps each prop expression in a `Memo`
+  (computed from the expression, which reads parent signals;
+  generated once per use site, parent scope). Child code reads
+  `title.get()`. Any parent expression — `name.get()`,
+  `format!(…)`, a memo — stays live. Prop handles are `Memo<T>`
+  (`Copy`); `Signal<T>` props pass through as `Memo` backed by the
+  signal read so one uniform type. Unused prop slots = one memo
+  created, never read, no subscriptions (lazy — verify: `Memo::new`
+  must not evaluate eagerly; add a test asserting no effect runs
+  until first `get()`).
+- **D2 approved** + shim deleted before M10 (recorded). Release
+  bench numbers before the split (2026-12-13, release, scaling
+  wall-clock): **0.041 / 0.369 / 11.614 ms @ 1k/10k/100k**,
+  visited=2 throughout — will be pasted into the `m8.0` commit
+  message beside the after numbers.
+- **D7 approved** + requests: same-key/changed-non-Signal-field
+  footgun documented (README + decisions); **debug-only warning**
+  (`debug_assert`-style `eprintln!` under `cfg(debug_assertions)`
+  acceptable, or a metrics counter — reuse `Counters` if trivial)
+  on duplicate keys; keyed diff uses a real minimal-move algorithm
+  (LIS-based, like DOM reconcilers); reverse-order test counts
+  moves (expect n−1 moves for a full reversal under LIS, 0
+  recreations, 0 reshapes).
+- **Gap 1 — keyframe scoping:** runtime renames `@keyframes` rules
+  to `<name>@<scope_id>` and rewrites `animation-name` /
+  `animation` shorthand references in that scope's declarations.
+  Test: two components, both `@keyframes pulse`, different stops →
+  each animates per its own stops.
+- **Gap 2 — `:global(...)` escape hatch:** `:global(sel)` compounds
+  are emitted unscattered (their inner selector used as-is, no scope
+  class inserted). Needed for theming rules (e.g. dark-mode class on
+  root). CSS variables already inherit correctly — unaffected.
+- **Gap 3 — unmount during dispatch:** arena subtree removal is
+  deferred until the current dispatch batch finishes (pipeline
+  `pending_removals` queue, applied at the existing structural
+  step). Test: a button's `on_click` flips an `if` containing
+  itself; dispatch completes, node gone next frame, no panic, no
+  handlers fired on the dead node.
+- **Gap 4 (M8.1 borrow discipline):** wrapping `InputDispatcher` in
+  `Rc<RefCell>` is safe only if **no borrow is held across any user
+  closure** — same three-phase rule as M5. Explicit in the M8.1
+  code: take handler `Rc`s out, drop the borrow, run closures, then
+  re-borrow to commit. Test: handler that mounts new nodes (via
+  `MountCtx`) during dispatch.
+- **Gap 5 — cascade note:** scoped rules gain one class of
+  specificity per compound, so scoped `.card` always beats global
+  `.card`. Stated in README + `deferred.md`? (docs, M8.3.)
+- **Gap 6 — trybuild pinning:** trybuild cases run **only on the
+  CI-pinned stable** (local nightly run documented as
+  expected-to-differ); each case targets a message the macro itself
+  writes (span + text ours; rustc's own wording only where
+  unavoidable, e.g. missing-brace EOF). `TRYBUILD=overwrite`
+  update step documented in README/decisions.
+
+**Owner confirmations needed:** D1 first-token form; D8 preferred
+fix (memo-backed props). On confirmation, M8.0 starts immediately.
+
+### Owner confirmations + reviewer prop/span details (2026-12-13)
+
+- **D1 confirmed:** first-token name form accepted (reads fine at
+  file top; rustfmt not formatting inside braces accepted as a DSL
+  cost).
+- **D8 confirmed** with three details to settle in M8.2 before
+  coding props:
+  1. **Equality bound:** prop kinds are decided by shape —
+     `callback` props (declared `callback name: <Fn type>` or
+     inferred from a non-`Copy` closure expression) are stored
+     as-is (`Rc<dyn Fn…>`), never memoized. Data props are
+     memo-backed and require `T: PartialEq + Clone`; a non-`PartialEq`
+     data type fails at the `Memo::new_with` bound — trybuild case
+     pins a macro-written hint message pointing at the prop
+     declaration ("prop `x` is not `PartialEq` — declare it
+     `callback x` if it is a function, or wrap it").
+  2. **Cost:** a literal prop and a bare `Signal`/`Memo` handle
+     expression pass straight through (no memo created). Test
+     asserts `memo_runs` delta 0 and no effect subscription for a
+     literal prop.
+  3. **Counter parity case:** parent Signal → child text prop:
+     one parent write = 1 signal write, 1 memo evaluation, 1 child
+     reshape, 1 frame, nothing else (exact counters).
+- **Span guard:** if a block's start line comes back 0 (future
+  rustc change), the macro falls back to the token string and emits
+  a dev warning (`compile_warning!`-style `eprintln!` is not
+  visible to users — use a `const _: () = { … }`? No: proc-macro
+  compile warnings need nightly `proc_macro::Diagnostic`. v1 guard:
+  fall back + record `line_mapped: false` in dev metadata; a
+  **CI/trybuild test on stable asserts the guard did not fire**
+  (the expansion embeds a `const` bool the test reads — simple
+  and loud). Documented in M8.2.

@@ -17,6 +17,7 @@ members = [
     "crates/rs-reactive",
     "crates/rs-style",
     "crates/rs-layout",
+    "crates/rs-runtime",
     "crates/rs-render",
     "crates/rs-platform",
     "crates/rs-dev",
@@ -41,6 +42,7 @@ rs-macro = { path = "crates/rs-macro" }
 rs-reactive = { path = "crates/rs-reactive" }
 rs-style = { path = "crates/rs-style" }
 rs-layout = { path = "crates/rs-layout" }
+rs-runtime = { path = "crates/rs-runtime" }
 rs-render = { path = "crates/rs-render" }
 rs-platform = { path = "crates/rs-platform" }
 rs-dev = { path = "crates/rs-dev" }

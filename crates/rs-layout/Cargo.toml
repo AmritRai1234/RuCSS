@@ -3,21 +3,10 @@ name = "rs-layout"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RuSS layout: Taffy integration, dirty tracking (spec §9)."
+description = "RuSS layout shim: re-exports rs-runtime (split at M8.0, deletion before M10)."
 
 [lints]
 workspace = true
 
-
 [dependencies]
-taffy.workspace = true
-rs-style = { path = "../rs-style" }
-lightningcss.workspace = true
-parcel_selectors.workspace = true
-rs-render = { path = "../rs-render" }
-rs-reactive.workspace = true
-unicode-segmentation.workspace = true
-
-[dev-dependencies]
-# M7 bench: HeadlessRenderer's clear color is `wgpu::Color`.
-wgpu.workspace = true
+rs-runtime = { path = "../rs-runtime" }

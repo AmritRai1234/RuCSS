@@ -2153,6 +2153,7 @@ dependencies = [
  "rs-platform",
  "rs-reactive",
  "rs-render",
+ "rs-runtime",
  "rs-style",
 ]
 
@@ -2177,14 +2178,7 @@ dependencies = [
 name = "rs-layout"
 version = "0.1.0"
 dependencies = [
- "lightningcss",
- "parcel_selectors",
- "rs-reactive",
- "rs-render",
- "rs-style",
- "taffy",
- "unicode-segmentation",
- "wgpu",
+ "rs-runtime",
 ]
 
 [[package]]
@@ -2222,6 +2216,21 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "rs-runtime"
+version = "0.1.0"
+dependencies = [
+ "lightningcss",
+ "parcel_selectors",
+ "rs-layout",
+ "rs-reactive",
+ "rs-render",
+ "rs-style",
+ "taffy",
+ "unicode-segmentation",
+ "wgpu",
 ]
 
 [[package]]
