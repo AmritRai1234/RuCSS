@@ -128,6 +128,10 @@ pub struct Pipeline {
     /// Shared ctx cells for the template builder (built once per
     /// `mount_component` from the fields above).
     pub(crate) ctx_cells: crate::template::CtxCells,
+    /// M8.2: scoped styles queued by nested component mounts
+    /// (`CtxCells::register_scoped`); drained after mounts and
+    /// at frame start.
+    scoped_sink: Rc<RefCell<Vec<(String, String, String)>>>,
     /// M6: scroll offsets hook for hit testing (always empty until
     /// scrolling lands; threaded so hit testing never rewrites).
     pub scroll_offsets: HashMap<NodeId, (f32, f32)>,
@@ -229,6 +233,7 @@ impl Pipeline {
             pending_mounts: Rc::new(RefCell::new(Vec::new())),
             dispatching: Rc::new(Cell::new(false)),
             dom_moves: Rc::new(Cell::new(0)),
+            scoped_sink: Rc::new(RefCell::new(Vec::new())),
             scoped_rules: Vec::new(),
             effective_rules_cache: Rc::new(RefCell::new(Vec::new())),
             effective_keyframes_cache: Rc::new(RefCell::new(Vec::new())),
@@ -264,6 +269,7 @@ impl Pipeline {
             &this.pending_mounts,
             &this.dispatching,
             &this.dom_moves,
+            &this.scoped_sink,
         );
         this.effective_rules_cache = Rc::new(RefCell::new(this.rules.clone()));
         this
@@ -428,6 +434,24 @@ impl Pipeline {
         self.styles = new_styles;
     }
 
+    /// Apply scoped styles queued by nested component mounts
+    /// (M8.2 sink). Called after every mount entry point and at
+    /// frame start (effect-driven mounts queue here too).
+    fn drain_scoped_sink(&mut self) {
+        let queued: Vec<(String, String, String)> =
+            std::mem::take(&mut *self.ctx_cells.scoped_sink.borrow_mut());
+        for (scope_id, css, filename) in queued {
+            // Pipeline::mount_component already registered this
+            // exact scope pre-mount (same rules): skip the
+            // redundant restyle-by-diff.
+            if self.scoped_rules.iter().any(|(id, _, _)| id == &scope_id) {
+                continue;
+            }
+            let (rules, _w, keyframes) = rs_style::scope_stylesheet(&css, &scope_id, &filename);
+            self.set_scoped_styles(&scope_id, rules, keyframes);
+        }
+    }
+
     /// Mount a component template (M8.1): registers its scoped
     /// styles (if any text), roots it in a fresh reactive scope,
     /// and instantiates nodes/effects/event wiring through the
@@ -447,7 +471,9 @@ impl Pipeline {
         let mut ctx = crate::template::MountCtx::new(self.ctx_cells.clone(), holes);
         // No preset scope_class: mount() reads it as the PARENT
         // class for the root rule — the pipeline root has none.
-        ctx.mount(tpl, None)
+        let mounted = ctx.mount(tpl, None);
+        self.drain_scoped_sink();
+        mounted
     }
 
     /// Mount a component template under an existing parent
@@ -464,7 +490,9 @@ impl Pipeline {
             self.set_scoped_styles(tpl.scope_id, rules, keyframes);
         }
         let mut ctx = crate::template::MountCtx::new(self.ctx_cells.clone(), holes);
-        ctx.mount(tpl, Some(parent))
+        let mounted = ctx.mount(tpl, Some(parent));
+        self.drain_scoped_sink();
+        mounted
     }
 
     /// A builder ctx over this pipeline's cells (tests, hand-built
@@ -1085,6 +1113,7 @@ impl Pipeline {
         // the sink's creation order == parent-before-child)
         // before layout consumes them.
         crate::template::apply_pending(&self.ctx_cells);
+        self.drain_scoped_sink();
         if self.structural_sink.replace(false) {
             self.mark_structural();
         }

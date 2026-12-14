@@ -1225,12 +1225,22 @@ fn execute_effect_free_fn(key: CompKey) -> bool {
 /// `peek()` reads without subscribing; `set(v)` writes and notifies
 /// only dependents — and only if `v != current` (equal writes are
 /// completely silent: no counters move, no effects run).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Signal<T> {
     key: SignalKey,
     _marker: PhantomData<*mut ()>,
     _value: PhantomData<fn() -> T>,
 }
+
+// Manual Clone+Copy (M8.2): the derived impls would wrongly
+// require `T: Copy`; every field is itself Copy for all T, so
+// the handle is Clone+Copy unconditionally (decisions Q1).
+impl<T> Clone for Signal<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Signal<T> {}
 
 impl<T> Signal<T> {
     pub fn new(value: T) -> Self
@@ -1418,12 +1428,19 @@ where
 /// subscribes the running computation. If a recomputation produces an
 /// equal value (via [`Memo::new_with`]'s equality), dependents are not
 /// notified and do not re-run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Memo<T> {
     key: CompKey,
     _marker: PhantomData<*mut ()>,
     _value: PhantomData<fn() -> T>,
 }
+
+impl<T> Clone for Memo<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Memo<T> {}
 
 impl<T> Memo<T>
 where

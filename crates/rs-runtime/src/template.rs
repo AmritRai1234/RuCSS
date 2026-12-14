@@ -40,10 +40,27 @@ use rs_reactive::{Effect, ScopeGuard};
 use crate::input::{Event, InputDispatcher};
 use crate::node::{NodeArena, NodeId, NodeKind};
 
+/// Dev-only provenance for a compiled template (M8.2, design
+/// §7): (file, per-block line/col ranges, `line_mapped` false
+/// when the macro's span guard fired). Present only under the
+/// `hot-reload` feature — release expansions carry no paths.
+#[cfg(feature = "hot-reload")]
+#[derive(Clone, Debug)]
+pub struct DevMeta {
+    pub file: String,
+    pub name: String,
+    /// `(block_name, start_line, start_col, end_line, end_col)`
+    /// per declaration block (1-based lines, 0-based cols).
+    pub blocks: Vec<(String, u32, u32, u32, u32)>,
+    pub line_mapped: bool,
+}
+
 /// A compiled component template (design §3): static shape as
 /// data, dynamic parts as numbered per-kind holes into
 /// [`HoleSet`]. Emitted by the macro, constructible by hand.
 pub struct Template {
+    #[cfg(feature = "hot-reload")]
+    pub dev: Option<DevMeta>,
     pub root: TemplateNode,
     /// Raw (unscoped) stylesheet text; scoped at mount.
     pub style: &'static str,
@@ -80,6 +97,9 @@ pub struct ElementTpl {
     pub attrs: Vec<(&'static str, AttrVal)>,
     /// `on_click(…)` etc → (`"click"`, `HoleSet.events` index).
     pub events: Vec<(&'static str, usize)>,
+    /// `value(expr)` on `input`: index into `HoleSet.values`
+    /// (M8.2). The builder registers the two-way field binding.
+    pub value_hole: Option<usize>,
     pub children: Vec<TemplateNode>,
 }
 
@@ -94,6 +114,7 @@ impl ElementTpl {
             class_hole: None,
             attrs: Vec::new(),
             events: Vec::new(),
+            value_hole: None,
             children: Vec::new(),
         }
     }
@@ -162,6 +183,8 @@ pub struct HoleSet {
     pub class_lists: Vec<ClassListHole>,
     pub attrs: Vec<AttrHole>,
     pub events: Vec<EventHole>,
+    /// Two-way input signals by index (`ElementTpl.value_hole`).
+    pub values: Vec<rs_reactive::Signal<String>>,
     pub if_conds: Vec<CondHole>,
     /// `ifs[i]` / `fors[i]` / `components[i]`: factories mounting
     /// one fragment under the given ctx (parent may be `None` for
@@ -190,9 +213,21 @@ pub struct CtxCells {
     pub pending_mounts: Rc<RefCell<Vec<PendingMount>>>,
     pub dispatching: Rc<Cell<bool>>,
     pub dom_moves: Rc<Cell<u64>>,
+    /// Scoped styles queued by nested component mounts (M8.2):
+    /// `(scope_id, css, filename)`. `Pipeline` drains this after
+    /// any mount (the builder cannot call `&mut Pipeline`).
+    pub scoped_sink: Rc<RefCell<Vec<(String, String, String)>>>,
 }
 
 impl CtxCells {
+    pub fn register_scoped(&self, scope_id: &str, css: &str, filename: &str) {
+        let mut q = self.scoped_sink.borrow_mut();
+        if q.iter().any(|(id, _, _)| id == scope_id) {
+            return;
+        }
+        q.push((scope_id.to_string(), css.to_string(), filename.to_string()));
+    }
+
     /// Pre-wiring placeholder used inside `Pipeline::new` before
     /// the real cells are cloned in (the placeholder's cells are
     /// dropped unused).
@@ -208,6 +243,7 @@ impl CtxCells {
             pending_mounts: Rc::new(RefCell::new(Vec::new())),
             dispatching: Rc::new(Cell::new(false)),
             dom_moves: Rc::new(Cell::new(0)),
+            scoped_sink: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -223,6 +259,7 @@ impl CtxCells {
         pending_mounts: &Rc<RefCell<Vec<PendingMount>>>,
         dispatching: &Rc<Cell<bool>>,
         dom_moves: &Rc<Cell<u64>>,
+        scoped_sink: &Rc<RefCell<Vec<(String, String, String)>>>,
     ) -> Self {
         Self {
             arena: arena.clone(),
@@ -235,6 +272,7 @@ impl CtxCells {
             pending_mounts: pending_mounts.clone(),
             dispatching: dispatching.clone(),
             dom_moves: dom_moves.clone(),
+            scoped_sink: scoped_sink.clone(),
         }
     }
 }
@@ -446,12 +484,29 @@ impl MountCtx {
         self.mount_component_inner(tpl, parent, parent_class)
     }
 
+    /// Queue this template's scoped styles for the pipeline to
+    /// apply after the current mount (M8.2 nested components:
+    /// factories see only `MountCtx`, never `&mut Pipeline`).
+    /// No-op for empty styles; duplicates are filtered
+    /// pipeline-side.
+    pub fn register_styles(&self, tpl: &Template) {
+        if !tpl.style.trim().is_empty() {
+            self.cells
+                .register_scoped(tpl.scope_id, tpl.style, tpl.scope_id);
+        }
+    }
+
     fn mount_component_inner(
         &mut self,
         tpl: &Template,
         parent: Option<NodeId>,
         parent_class: Option<String>,
     ) -> Mounted {
+        // NOTE: scoped-style registration for nested components
+        // is explicit (`register_styles`, called by generated
+        // component factories, M8.2) — queueing here would change
+        // long-standing `MountCtx::mount` semantics for direct
+        // ctx users (tests), which never registered styles.
         // Capture the outer scope BEFORE scope() steals current;
         // leave() must restore it (enter()'s own token would be
         // this scope's id — restoring that would leak the scope
@@ -656,6 +711,15 @@ impl MountCtx {
             let tid = a.create(NodeKind::Text(String::new()), Some(id));
             drop(a);
             self.cells.new_nodes_sink.borrow_mut().push(tid);
+        }
+        // Two-way `value(expr)` (M8.2): the builder registers the
+        // field binding itself (it holds both cells); plumbing a
+        // Pipeline handle into generated glue would be fragile.
+        if let Some(vi) = el.value_hole {
+            let signal = self.holes.values.get(vi).copied();
+            let arena_ref = self.cells.arena.borrow();
+            let mut inp = self.cells.input.borrow_mut();
+            let _ = inp.register_field(&arena_ref, id, signal);
         }
         // --- class effects (cond classes + class hole share one
         // effect: recompute the full dynamic suffix).
