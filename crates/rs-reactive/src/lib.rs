@@ -1284,6 +1284,46 @@ impl<T> Signal<T> {
         .expect("RuSS reactive: Signal::peek outside a runtime")
     }
 
+    /// Borrow the current value as `&T` inside `f`, without
+    /// cloning it (M8.2 reviewer item: reading a `Signal<String>`
+    /// via `get()` clones the whole String on every read; text
+    /// holes and `value(draft)` should not pay that per frame).
+    ///
+    /// Subscribes like [`Signal::get`] (the version is tracked
+    /// before `f` runs). The closure runs while the runtime cell
+    /// is borrowed, so `f` must NOT call any other reactive API
+    /// (signal reads/writes, `Effect::new`, …) — that re-entry
+    /// panics on the `RefCell` borrow, same as calling reactive
+    /// APIs from inside a memo computation that holds state.
+    /// Derived values that need owned data should return them
+    /// from `f` (e.g. `|s| s.len()`, `|s| s.chars().count()`);
+    /// storing the `&T` past the call is a borrow-checker error.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R
+    where
+        T: 'static,
+    {
+        let version = with_runtime(|rt| {
+            let cell = rt
+                .signal_cell(self.key)
+                .expect("RuSS reactive: stale Signal handle (scope disposed?)");
+            cell.version
+        })
+        .expect("RuSS reactive: Signal::with outside a runtime");
+        track_read(SourceId::Signal(self.key), version);
+        let result = with_runtime(|rt| {
+            let cell = rt
+                .signal_cell(self.key)
+                .expect("RuSS reactive: stale Signal handle (scope disposed?)");
+            let value = cell
+                .value
+                .downcast_ref::<T>()
+                .expect("RuSS reactive: Signal type mismatch");
+            f(value)
+        })
+        .expect("RuSS reactive: Signal::with outside a runtime");
+        result
+    }
+
     /// Write `value`. Returns `true` if the value changed (and
     /// dependents were notified), `false` for an equal write, which is
     /// a complete no-op.
@@ -1495,6 +1535,47 @@ where
         T: Clone + 'static,
     {
         untracked(|| self.get())
+    }
+
+    /// Borrow the settled value as `&T` inside `f` without
+    /// cloning (the memo counterpart of [`Signal::with`]).
+    /// Subscribes like [`Memo::get`]. Same re-entrancy rule:
+    /// `f` runs with the runtime cell borrowed and must not
+    /// call other reactive APIs.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R
+    where
+        T: Clone + PartialEq + 'static,
+    {
+        settle_memo_free(self.key);
+        let (version, has_value) = with_runtime(|rt| {
+            let c = rt
+                .comp(self.key)
+                .expect("RuSS reactive: stale Memo handle (scope disposed?)");
+            let has = matches!(&c.kind, CompKind::Memo { value: Some(_), .. });
+            (c.version, has)
+        })
+        .expect("RuSS reactive: Memo::with outside a runtime");
+        if !has_value {
+            panic!("RuSS reactive: memo has no value (its computation panicked — see panics())");
+        }
+        track_read(SourceId::Memo(self.key), version);
+        with_runtime(|rt| {
+            let c = rt
+                .comp(self.key)
+                .expect("RuSS reactive: stale Memo handle (scope disposed?)");
+            match &c.kind {
+                CompKind::Memo { value: Some(v), .. } => {
+                    let value = v
+                        .downcast_ref::<T>()
+                        .expect("RuSS reactive: Memo type mismatch");
+                    f(value)
+                }
+                _ => panic!(
+                    "RuSS reactive: memo has no value (its computation panicked — see panics())"
+                ),
+            }
+        })
+        .expect("RuSS reactive: Memo::with outside a runtime")
     }
 }
 
@@ -2138,5 +2219,58 @@ mod tests {
             assert_eq!(stats().signal_writes, 1);
         }
         assert_eq!(stats().signal_writes, 1, "outer runtime restored");
+    }
+
+    #[test]
+    fn signal_with_borrows_tracks_and_sees_updates() {
+        let _g = fresh();
+        set_defer_flush(false);
+        let s = Signal::new("hello".to_string());
+        // Borrow without cloning: lengths and slices read in place.
+        assert_eq!(s.with(|v| v.len()), 5);
+        assert_eq!(s.with(|v| v[1..3].to_string()), "el");
+        // with() subscribes like get(): an effect reading through
+        // it re-runs on write, and ONLY on a real change.
+        let seen = Rc::new(RefCell::new(String::new()));
+        let seen2 = seen.clone();
+        let s3 = s.clone();
+        let _e = Effect::new(move || {
+            *seen2.borrow_mut() = s3.with(|v| v.to_uppercase());
+        });
+        assert_eq!(seen.borrow().as_str(), "HELLO");
+        let before = stats();
+        s.set("world".to_string());
+        assert_eq!(seen.borrow().as_str(), "WORLD");
+        assert_eq!(stats().effect_runs - before.effect_runs, 1);
+        s.set("world".to_string()); // equal write: silent
+        assert_eq!(stats().effect_runs - before.effect_runs, 1);
+        // untracked() suppresses the subscription, as with get().
+        let runs = Rc::new(Cell::new(0));
+        let runs2 = runs.clone();
+        let s4 = s.clone();
+        let _e2 = Effect::new(move || {
+            runs2.set(runs2.get() + 1);
+            let _ = untracked(|| s4.with(|v| v.len()));
+        });
+        s.set("again".to_string());
+        assert_eq!(runs.get(), 1, "untracked with() must not subscribe");
+    }
+
+    #[test]
+    fn memo_with_borrows_and_tracks() {
+        let _g = fresh();
+        set_defer_flush(false);
+        let s = Signal::new("abc".to_string());
+        let s2 = s.clone();
+        let m = Memo::new(move || s2.get() + "d");
+        assert_eq!(m.with(|v| v.len()), 4);
+        let seen = Rc::new(Cell::new(0usize));
+        let seen2 = seen.clone();
+        let _e = Effect::new(move || {
+            seen2.set(m.with(|v| v.len()));
+        });
+        assert_eq!(seen.get(), 4);
+        s.set("longer".to_string());
+        assert_eq!(seen.get(), 7);
     }
 }

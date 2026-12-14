@@ -1710,14 +1710,48 @@ The measure memo in `tree.rs` was reverted to exact-width-only (key = text + sty
 **Q5: run_tracked untracked-depth regression test.**
 Added test `run_tracked_tracks_own_reads_inside_untracked_and_batch` (see `crates/rs-reactive/src/lib.rs`). It creates an `Effect` inside `untracked(|| ...)` and inside `batch(|| ...)`, then verifies the effect subscribes to its signal reads and re-runs when the signal changes — proving that an effect created inside an untracked/batch context still tracks its own reads afterwards.
 
-### M8.2 bench results (5x each, release, medians)
+### M8.2 bench results — final (interleaved 5x each vs m8.0 tag, release, medians)
 
-| Config   | n=1k     | n=10k    | n=100k   |
-|----------|----------|----------|----------|
-| m8.0     | 0.043 ms | 0.375 ms | 11.808 ms |
-| m8.1     | 0.066 ms | 0.579 ms | 12.183 ms |
-| m8.1+fix | 0.055 ms | 0.387 ms | 12.000 ms |
+| Config                | n=1k     | n=10k    | n=100k   |
+|-----------------------|----------|----------|----------|
+| m8.0                  | 0.043 ms | 0.357 ms | 11.66 ms |
+| m8.1                  | 0.056 ms | 0.711 ms | 12.30 ms |
+| m8.1 + scan limit     | 0.054 ms | 0.520 ms | 12.30 ms |
+| HEAD + O(1) index     | 0.043 ms | 0.357 ms | 12.49 ms |
 
-Regression at m8.1: +53% @1k, +54% @10k, +3% @100k. Root cause: `DEFAULT_SHAPE_CACHE_CAPACITY` 512→8192 made `wider_offer_hit` iterate the entire cache (O(n)) on every shape call. Fix: bounded scan (`WIDER_OFFER_SCAN_LIMIT = 1024`) — O(1) regardless of cache size. Post-fix: +28% @1k (residual from Rc<RefCell> dispatcher + pending-mount checks), +3% @10k, +2% @100k — within noise.
+Root cause 1: `DEFAULT_SHAPE_CACHE_CAPACITY` 512→8192 made
+`wider_offer_hit` iterate the entire cache on every miss.
+Root cause 2 (the residual +29%@1k/+36%@10k the reviewer measured
+after the 1024-scan limit): the bounded scan *itself* — at 1k/10k
+nodes it still walked up to 1024 entries per shape miss.
+Fix: `replay_index: HashMap<(text, style-bits, align), Vec<width_bits>>`
+in `rs-render::text`; `wider_offer_hit` is one hash probe plus a
+`cache.peek` per historical width for that exact text. LRU-victim
+widths are pruned on `cache_put` (victim captured via `peek_lru`
+*before* the put). The reviewer's `frame()`/pending-checks and
+`Rc<RefCell>` dispatcher suspects are exonerated: no residual at
+1k/10k and none at 100k where per-frame costs would also show.
 
-CI bounds tightened to ≈1.5× measured: n=1k → 0.1 ms, n=10k → 0.6 ms, n=100k → 18.0 ms. A 14–48% regression now fails CI (previously passed at bounds 1.0/2.0/30.0).
+CI policy (reviewer item): wall-clock bounds are generous in CI
+(`RS_BENCH_SCALE=3` env in ci.yml → 0.3/2.4/54 ms) — tight bounds
+flake on shared runners and teach people to ignore red. The tight
+local bounds (0.1/0.8/18.0 ≈ 2×/2×/1.5× measured) stay in the test
+for local runs. Structural assertions (visited=2, reshapes=1,
+fragments=1 per change) are exact at every scale in both modes.
+
+RTL replay (reviewer item): cosmic-text maps `Start` to physical
+`Align::Left` in this engine (no direction property), so
+single-line glyph x positions are offer-independent for RTL text
+too. Pinned by `rtl_single_line_replay_is_offer_independent`
+(Hebrew, fresh engines at 400 vs 200 offers byte-identical glyphs;
+Right alignment reshapes, never replays). If a `direction`
+property lands later, `Start` must map to the right for RTL and
+the replay condition must check direction — noted in the
+`wider_offer_hit` doc comment.
+
+Signal::with / Memo::with (reviewer item): `Signal::with(|v| ...)`
+borrows the value in place (track-then-borrow; `f` runs under the
+runtime borrow and must not re-enter the runtime). Same for
+`Memo::with` after settling. Tests:
+`signal_with_borrows_tracks_and_sees_updates`,
+`memo_with_borrows_and_tracks`.

@@ -415,7 +415,12 @@ fn scaling_structural_flat_1k() {
 fn scaling_wallclock_1k_10k_100k() {
     let _guard = rs_reactive::install_runtime();
     rs_reactive::set_defer_flush(false);
+    let scale: f64 = std::env::var("RS_BENCH_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
     for (n, bound_ms) in [(1_000usize, 0.1), (10_000, 0.8), (100_000, 18.0)] {
+        let bound_ms = bound_ms * scale;
         let mut a = NodeArena::new();
         let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
         let mut dynamic = root;
