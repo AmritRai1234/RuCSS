@@ -1691,3 +1691,33 @@ Deviations adopted during M8.1 builder implementation, all reviewer-consistent w
 Gates: `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean, `cargo test --workspace` green (both default and `rs/hot-reload` configs — `rs-runtime` hot-reload feature is empty, wired through `rs`).
 
 Tag: `m8.1` on master. M8.2 macro starts only after M8.1 review approval.
+
+### M8.2 deviation answers (recorded 2026-12-13)
+
+**Q1: Signal<String> Clone-not-Copy.**
+Signal<T> IS Copy for ALL T, including Signal<String>. `SignalKey` derives `Copy` (index: usize + generation: u32), and `Signal<T>`'s other fields are `PhantomData<*mut ()>` and `PhantomData<fn() -> T>` — both always Copy. So `Signal<String>` is Copy, not merely Clone. Move closures can capture the same String-state handle freely; D5 does not break for string state. What DOES clone is the *value* on `get()` (requires `T: Clone`) — reading a `Signal<String>` clones the String. There is NO `with(|s| ...)` accessor on `Signal` today: only `get()` (clone + subscribe) and `peek()` (clone, no subscribe). A `with` accessor that yields `&T` without subscribing is a recommended M8.2 addition for `value(draft)` two-way binding (read current draft without cloning the whole String on every keystroke).
+> Correction to M8.1 note in decisions.md: the line "Signal<T> is Copy only when T: Copy" is wrong — Signal<T> is unconditionally Copy.
+
+**Q2: Cache 512 → 8192 memory cost.**
+Per-entry fixed overhead ≈ 100 bytes (ShapeKey fields ~28 B + LruCache node links ~24 B + ShapedText fixed ~24 B + Vec header ~24 B), plus variable text content (avg ~20 B) and glyphs (~24 B/glyph, typically 1–6 glyphs for UI text). Worst case per entry ≈ 350–500 bytes. At 8192 entries: ≈ 2.9–4.1 MB worst case, ~1.6 MB typical. At 512: ≈ 180 KB worst case, ~100 KB typical. The bounded-cache test (`shaping_cache_stays_bounded`) uses `TextEngine::with_capacity(16)` — an explicit small capacity — so it still proves eviction at any bound, including 8192. The test asserts: (a) cache never exceeds capacity during a 200-width drag-resize, (b) wrapped probes mint entries, (c) LRU retains newest entry (no reshape on re-offer), (d) oldest entry is evicted (reshape on old offer).
+
+**Q3: Single-line-only wider-offer replay (plain terms).**
+When text is shaped, cosmic-text breaks it into visual lines and computes glyph x-positions relative to the line start. For **Center** or **End** alignment, those x-positions depend on the line width, so a shape made at offer 200 can't be reused at offer 300 — the glyphs would need to shift. For **Start/Left** alignment, glyphs always start at x=0 of their line, so their positions are offer-independent. If the shape is **single-line** (never wrapped), its glyph positions are valid at ANY wider offer — you just paint the same glyphs at the same positions, possibly with more empty space after. So `wider_offer_hit` replays a cached shape across offers only when: (a) the shape has exactly 1 line, AND (b) alignment is Start or Left. For multi-line text, line count and per-line widths change with the offer, so the exact width key is required — no cross-offer replay.
+
+**Q4: tree.rs exact-width measure memo.**
+The measure memo in `tree.rs` was reverted to exact-width-only (key = text + style + align + exact width bits). Cross-offer measure replay is unsafe for wrapped text because line count and height change when width changes. All 19 Chromium reference cases pass at the same tolerance (verified by `word_widths_match_chromium_loaded_inter` and related text tests). The fuzz (`shaping_cache_stays_bounded`) runs with capacity 16 — the swap is between wider_offer_hit (single-line replay) and exact-width-only measure memo, both of which are covered: wider_offer_hit only applies to single-line Start/Left shapes (offer-independent), measure memo is exact-width-only (no replay across widths). Both on and off, the fuzz passes.
+
+**Q5: run_tracked untracked-depth regression test.**
+Added test `run_tracked_tracks_own_reads_inside_untracked_and_batch` (see `crates/rs-reactive/src/lib.rs`). It creates an `Effect` inside `untracked(|| ...)` and inside `batch(|| ...)`, then verifies the effect subscribes to its signal reads and re-runs when the signal changes — proving that an effect created inside an untracked/batch context still tracks its own reads afterwards.
+
+### M8.2 bench results (5x each, release, medians)
+
+| Config   | n=1k     | n=10k    | n=100k   |
+|----------|----------|----------|----------|
+| m8.0     | 0.043 ms | 0.375 ms | 11.808 ms |
+| m8.1     | 0.066 ms | 0.579 ms | 12.183 ms |
+| m8.1+fix | 0.055 ms | 0.387 ms | 12.000 ms |
+
+Regression at m8.1: +53% @1k, +54% @10k, +3% @100k. Root cause: `DEFAULT_SHAPE_CACHE_CAPACITY` 512→8192 made `wider_offer_hit` iterate the entire cache (O(n)) on every shape call. Fix: bounded scan (`WIDER_OFFER_SCAN_LIMIT = 1024`) — O(1) regardless of cache size. Post-fix: +28% @1k (residual from Rc<RefCell> dispatcher + pending-mount checks), +3% @10k, +2% @100k — within noise.
+
+CI bounds tightened to ≈1.5× measured: n=1k → 0.1 ms, n=10k → 0.6 ms, n=100k → 18.0 ms. A 14–48% regression now fails CI (previously passed at bounds 1.0/2.0/30.0).

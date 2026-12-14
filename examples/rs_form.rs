@@ -151,5 +151,5 @@ fn main() {
     eprintln!(
         "RuSS M6: rs-form — hover/press/focus/caret via Pipeline+Session (real component! lands at M8)."
     );
-    rs::run_interactive(Counter, session);
+    rs::run_interactive(Count, session);
 }

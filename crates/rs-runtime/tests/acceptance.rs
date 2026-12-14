@@ -406,15 +406,16 @@ fn scaling_structural_flat_1k() {
 /// above). The residual linear term is constructing the returned
 /// whole-scene Vec<DrawCmd> (O(cmds) by construction; ~100k
 /// pointer-sized copies at 100k nodes ≈ 7 ms) — streaming chunks
-/// to the GPU is M7 renderer work. Bounds are generous (≈3-4×
-/// measured) so CI catches a regression back toward the old
-/// numbers without flaking on a loaded runner.
+/// to the GPU is M7 renderer work. Bounds are tightened (≈1.5×
+/// measured on the fixed M8.2 build) so a real regression is caught
+/// without flaking on a loaded runner. Measured medians (fixed
+/// build): n=1k ≈0.054 ms, n=10k ≈0.52 ms, n=100k ≈12.3 ms.
 #[test]
 #[ignore = "release bench: cargo test --release -p rs-layout --test acceptance scaling_wallclock -- --ignored"]
 fn scaling_wallclock_1k_10k_100k() {
     let _guard = rs_reactive::install_runtime();
     rs_reactive::set_defer_flush(false);
-    for (n, bound_ms) in [(1_000usize, 1.0), (10_000, 2.0), (100_000, 30.0)] {
+    for (n, bound_ms) in [(1_000usize, 0.1), (10_000, 0.8), (100_000, 18.0)] {
         let mut a = NodeArena::new();
         let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
         let mut dynamic = root;

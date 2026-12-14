@@ -256,9 +256,33 @@ impl TextEngine {
     ///    wider (one long row appended) must not re-shape every
     ///    untouched row just because their canvas got wider.
     ///
-    /// Cache iteration order is LRU-ish; any qualifying entry is
-    /// exact. Returns a clone clamped to the offer; never counts
-    /// as a shaping run.
+    /// Scan is bounded by `WIDER_OFFER_SCAN_LIMIT` entries: any
+    /// qualifying entry within that bound is exact. Keeps the replay
+    /// check effectively O(1) (bounded by a constant) even when the
+    /// cache is large (8192 at default), which prevents the M8.1
+    /// scaling regression at 10k nodes. Entries further back in the
+    /// LRU simply fall through to a normal reshape — correct, just
+    /// slightly less cache-efficient. No extra memory is allocated,
+    /// unlike a secondary index, so large caches don't add pressure.
+    const WIDER_OFFER_SCAN_LIMIT: usize = 1024;
+
+    /// Find a cached shape of the same text/style/align whose
+    /// glyphs are exact at `available_width`. Two exactness
+    /// grounds, either sufficient:
+    ///
+    /// 1. **Wider offer that fits** (`offered >= available` and
+    ///    `shaped.width <= available`): no line wrapped
+    ///    differently than at the new offer.
+    /// 2. **Single-line, inline-start shape** at *any* offer that
+    ///    fits it: one line that never wrapped has offer-free
+    ///    glyph positions (paint lays glyphs out from the inline
+    ///    start; Center/End re-anchor per line width, so they are
+    ///    excluded). This is the common case — a list growing
+    ///    wider (one long row appended) must not re-shape every
+    ///    untouched row just because their canvas got wider.
+    ///
+    /// Scan is bounded by `WIDER_OFFER_SCAN_LIMIT` entries. Returns
+    /// a clone clamped to the offer; never counts as a shaping run.
     fn wider_offer_hit(
         &self,
         text: &str,
@@ -266,7 +290,12 @@ impl TextEngine {
         align: TextAlign,
         available_width: f32,
     ) -> Option<ShapedText> {
+        let mut scanned = 0usize;
         for (key, shaped) in self.cache.iter() {
+            scanned += 1;
+            if scanned > Self::WIDER_OFFER_SCAN_LIMIT {
+                break;
+            }
             if key.text != text
                 || key.font_size_bits != style.font_size.to_bits()
                 || key.font_weight != style.font_weight

@@ -1996,6 +1996,57 @@ mod tests {
         assert_eq!(sum.get(), 30);
     }
 
+    /// M8.2 regression test: an effect created inside `untracked` or `batch`
+    /// still tracks its own reads afterwards. Before the `run_tracked`
+    /// save/reset/restore fix, `untracked_depth` leaked into nested
+    /// `Effect::new` runs, so branch/row effects subscribed to nothing.
+    #[test]
+    fn run_tracked_tracks_own_reads_inside_untracked_and_batch() {
+        // Inside untracked: the effect's factory runs under untracked(),
+        // but the effect itself must subscribe to its own reads.
+        let _g = fresh();
+        let s = Signal::new(1);
+        let runs = Rc::new(Cell::new(0));
+        let seen = Rc::new(Cell::new(0));
+        let (r2, seen2) = (runs.clone(), seen.clone());
+        untracked(|| {
+            let _e = Effect::new(move || {
+                r2.set(r2.get() + 1);
+                seen2.set(s.get());
+            });
+        });
+        assert_eq!(seen.get(), 1, "effect ran once at creation");
+        s.set(5);
+        assert_eq!(
+            runs.get(),
+            2,
+            "effect re-subscribed and re-ran after untracked"
+        );
+        assert_eq!(seen.get(), 5);
+
+        // Inside batch: same guarantee — batch groups writes but must not
+        // suppress an effect's own read tracking.
+        let _g2 = fresh();
+        let s2 = Signal::new(10);
+        let runs2 = Rc::new(Cell::new(0));
+        let seen2b = Rc::new(Cell::new(0));
+        let (r3, seen3) = (runs2.clone(), seen2b.clone());
+        batch(|| {
+            let _e = Effect::new(move || {
+                r3.set(r3.get() + 1);
+                seen3.set(s2.get());
+            });
+        });
+        assert_eq!(seen2b.get(), 10, "batch effect ran once at creation");
+        s2.set(20);
+        assert_eq!(
+            runs2.get(),
+            2,
+            "batch effect re-ran after its own read changed"
+        );
+        assert_eq!(seen2b.get(), 20);
+    }
+
     #[test]
     fn add_assign_sugar_on_copy_handle() {
         let _g = fresh();
