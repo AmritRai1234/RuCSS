@@ -1933,3 +1933,14 @@ Regression test `layout_input_fills_row_not_smoshed` asserts
 card >= 500px and input width > 180px at a 960x600 frame
 (previously 18px). Lesson: in this engine an `<input>` needs an
 explicit grow/width — it will not stretch on its own.
+
+### M8.3 follow-up 2 — checkbox is a box, not a glyph
+
+User: the check button looked "like a line not box". It was a
+transparent button containing a bare ☐/☑ text glyph with 2px
+padding — i.e. a glyph sliver. Fix: `.check` is now a fixed
+24x24px flex-centered box (dark fill, 2px indigo border, 6px
+radius) and the glyph moves into a `.mark` span: white "✓" when
+done, empty when not (the box outline itself reads as the
+unchecked state). Layout regression test extended to add a todo
+through the UI and assert the check rect is >= 20x20px.

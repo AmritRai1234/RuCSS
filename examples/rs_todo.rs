@@ -49,7 +49,7 @@ component! {
                     box.item.done(todo.done.get()) {
                         button.check on_click(|| {
                             todo.done.set(!todo.done.get());
-                        }) { text { if todo.done.get() { "☑" } else { "☐" } } }
+                        }) { box.mark { if todo.done.get() { "✓" } else { "" } } }
                         text { todo.title.clone() }
                         button.del on_click(|| {
                             let mut list = todos.get();
@@ -79,8 +79,11 @@ component! {
         .item { display: flex; flex-direction: row; gap: 8px; padding: 8px;
                 background: #1e1f2e; }
         .item.done { color: #71717a; }
-        .check { background: transparent; color: #a5b4fc; padding: 2px 8px;
-                 cursor: pointer; flex-shrink: 0; }
+        .check { display: flex; align-items: center; justify-content: center;
+                 width: 24px; height: 24px; flex-shrink: 0; cursor: pointer;
+                 background: #2a2b40; border-color: #4f46e5; border-width: 2px;
+                 border-radius: 6px; }
+        .mark { color: #ffffff; font-size: 16px; }
         .del { background: transparent; color: #f87171; padding: 2px 8px;
                cursor: pointer; flex-shrink: 0; }
     }
@@ -99,6 +102,6 @@ fn main() {
     let _mounted = TodoApp::mount(&mut ctx, None);
     drop(ctx);
 
-    eprintln!("RuSS: rs-todo — type, press Add, click ☐/× on rows.");
+    eprintln!("RuSS: rs-todo — type, press Add, click the checkbox/× on rows.");
     rs::run_interactive(TodoApp, rs::platform::Session::new(pipe));
 }

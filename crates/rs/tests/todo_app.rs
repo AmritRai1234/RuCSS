@@ -51,7 +51,7 @@ component! {
                     box.item.done(todo.done.get()) {
                         button.check on_click(|| {
                             todo.done.set(!todo.done.get());
-                        }) { text { if todo.done.get() { "☑" } else { "☐" } } }
+                        }) { box.mark { if todo.done.get() { "✓" } else { "" } } }
                         text { todo.title.clone() }
                         button.del on_click(|| {
                             let mut list = todos.get();
@@ -78,8 +78,11 @@ component! {
         .item { display: flex; flex-direction: row; gap: 8px; padding: 8px;
                 background: #1e1f2e; }
         .item.done { color: #71717a; }
-        .check { background: transparent; color: #a5b4fc; padding: 2px 8px;
-                 cursor: pointer; flex-shrink: 0; }
+        .check { display: flex; align-items: center; justify-content: center;
+                 width: 24px; height: 24px; flex-shrink: 0; cursor: pointer;
+                 background: #2a2b40; border-color: #4f46e5; border-width: 2px;
+                 border-radius: 6px; }
+        .mark { color: #ffffff; font-size: 16px; }
         .del { background: transparent; color: #f87171; padding: 2px 8px;
                cursor: pointer; flex-shrink: 0; }
     }
@@ -185,7 +188,10 @@ fn todo_app_end_to_end_headless() {
         !texts.iter().any(|t| t.contains("Nothing here yet")),
         "empty state gone: {texts:?}"
     );
-    assert!(texts.iter().any(|t| t == "☐"), "unchecked box: {texts:?}");
+    assert!(
+        !texts.iter().any(|t| t == "✓"),
+        "unchecked: no checkmark yet: {texts:?}"
+    );
 
     // Toggle done via the row's check button.
     let after_add = children_of(&pipe, root);
@@ -206,7 +212,10 @@ fn todo_app_end_to_end_headless() {
     pipe.frame((500.0, 400.0));
     let mut texts = Vec::new();
     all_text(&pipe, root, &mut texts);
-    assert!(texts.iter().any(|t| t == "☑"), "checked box: {texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "✓"),
+        "checkmarked after toggle: {texts:?}"
+    );
 
     // Delete via ×: row gone, empty state back.
     click_at(&mut pipe, item_kids[2]);
@@ -246,11 +255,36 @@ fn layout_input_fills_row_not_smoshed() {
     assert!(iw > 180.0, "input width {iw} (was 18px collapsed)");
     assert!(ih >= 30.0, "input height {ih}");
     assert!(aw >= 40.0, "Add button width {aw}");
+
     assert!(
         ix + iw <= _cx + card_w,
         "input right edge {} past card right edge {}",
         ix + iw,
         _cx + card_w
+    );
+
+    // Add a todo through the UI, then measure the checkbox:
+    // it must be a ~24x24 box, not a glyph sliver.
+    focus_at(&mut pipe, input_id);
+    pipe.dispatch(InputEvent::TextInput("measure me".into()));
+    pipe.frame((960.0, 600.0));
+    click_at(&mut pipe, add_id);
+    pipe.frame((960.0, 600.0));
+    let kids_now = children_of(&pipe, root);
+    let item = kids_now
+        .iter()
+        .copied()
+        .find(|k| {
+            let mut t = Vec::new();
+            all_text(&pipe, *k, &mut t);
+            t.iter().any(|x| x == "measure me")
+        })
+        .expect("todo row mounted");
+    let check_id = children_of(&pipe, item)[0];
+    let (_kx, _ky, kw, kh) = pipe.rect_of(check_id);
+    assert!(
+        kw >= 20.0 && kh >= 20.0,
+        "checkbox is {kw}x{kh} — not a box (was a text sliver)"
     );
     drop(mounted);
 }
