@@ -1,0 +1,5 @@
+error: component!: unknown tag `div` — built-in tags are box, text, button, input, image, scroll (a Capitalised name is a component use)
+ --> tests/cases/01_unknown_tag.rs:4:12
+  |
+4 |     view { div { text { n } } }
+  |            ^^^

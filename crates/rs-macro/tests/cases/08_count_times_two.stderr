@@ -1,0 +1,13 @@
+error[E0369]: cannot multiply `Signal<{integer}>` by `{integer}`
+ --> tests/cases/08_count_times_two.rs:9:31
+  |
+9 |     view { box { text { count * 2 } } }
+  |                         ----- ^ - {integer}
+  |                         |
+  |                         Signal<{integer}>
+  |
+note: `Signal<{integer}>` does not implement `Mul<{integer}>`
+ --> $WORKSPACE/crates/rs-reactive/src/lib.rs
+  |
+  | pub struct Signal<T> {
+  | ^^^^^^^^^^^^^^^^^^^^ `Signal<{integer}>` is defined in another crate

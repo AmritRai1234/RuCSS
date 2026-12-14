@@ -1,0 +1,5 @@
+error: component!: duplicate declaration of `n` (props/state/memo/fn share one namespace)
+ --> tests/cases/04_duplicate_state.rs:4:11
+  |
+4 |     state n = 1;
+  |           ^

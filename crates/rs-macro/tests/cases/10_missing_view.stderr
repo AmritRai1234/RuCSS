@@ -1,0 +1,5 @@
+error: component!: missing required `view` block
+ --> tests/cases/10_missing_view.rs:2:5
+  |
+2 |     Bad
+  |     ^^^

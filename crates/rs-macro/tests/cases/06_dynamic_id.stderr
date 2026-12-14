@@ -1,0 +1,5 @@
+error: component!: dynamic `id(expr)` is rejected in v1 (ids are template-static; use `#name` or classes)
+ --> tests/cases/06_dynamic_id.rs:4:16
+  |
+4 |     view { box id(s) { text { "x" } } }
+  |                ^^

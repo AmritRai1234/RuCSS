@@ -1,0 +1,58 @@
+error[E0277]: the trait bound `NoEq: Clone` is not satisfied
+  --> tests/cases/09_non_partial_eq_prop.rs:7:1
+   |
+ 7 | / rs::prelude::component! {
+ 8 | |     Bad
+ 9 | |     state raw = NoEq(1);
+10 | |     view { box { Kid(v: raw) {} } }
+11 | | }
+   | |_^ the trait `Clone` is not implemented for `NoEq`
+   |
+note: required by a bound in `Signal::<T>::get`
+  --> $WORKSPACE/crates/rs-reactive/src/lib.rs
+   |
+   |     pub fn get(&self) -> T
+   |            --- required by a bound in this associated function
+   |     where
+   |         T: Clone + 'static,
+   |            ^^^^^ required by this bound in `Signal::<T>::get`
+   = note: this error originates in the macro `rs::prelude::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider annotating `NoEq` with `#[derive(Clone)]`
+   |
+ 1 + #[derive(Clone)]
+ 2 | struct NoEq(i32);
+   |
+
+error[E0277]: can't compare `NoEq` with `NoEq`
+  --> tests/cases/09_non_partial_eq_prop.rs:7:1
+   |
+ 7 | / rs::prelude::component! {
+ 8 | |     Bad
+ 9 | |     state raw = NoEq(1);
+10 | |     view { box { Kid(v: raw) {} } }
+11 | | }
+   | |_^ no implementation for `NoEq == NoEq`
+   |
+   = help: the trait `PartialEq` is not implemented for `NoEq`
+note: required by a bound in `Memo::<T>::const_from_signal`
+  --> $WORKSPACE/crates/rs-reactive/src/lib.rs
+   |
+   |     T: Clone + PartialEq + 'static,
+   |                ^^^^^^^^^ required by this bound in `Memo::<T>::const_from_signal`
+...
+   |     pub fn const_from_signal<S, F>(signal: S, mut read: F) -> Self
+   |            ----------------- required by a bound in this associated function
+   = note: this error originates in the macro `rs::prelude::component` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider annotating `NoEq` with `#[derive(PartialEq)]`
+   |
+ 1 + #[derive(PartialEq)]
+ 2 | struct NoEq(i32);
+   |
+
+warning: unused variable: `v`
+ --> tests/cases/09_non_partial_eq_prop.rs:4:13
+  |
+4 |     props { v: NoEq }
+  |             ^ help: if this is intentional, prefix it with an underscore: `_v`
+  |
+  = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default

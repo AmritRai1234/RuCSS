@@ -1,0 +1,5 @@
+error: component!: unknown block `styles` — expected props, state, memo, fn, view or style
+ --> tests/cases/02_unknown_block.rs:4:5
+  |
+4 |     styles { .x { color: red; } }
+  |     ^^^^^^

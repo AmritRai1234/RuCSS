@@ -1,0 +1,5 @@
+error: component!: needs a component name first (Capitalised), e.g. `component! { Counter state count = 0; … }`
+ --> tests/cases/03_missing_name.rs:2:5
+  |
+2 |     state n = 0;
+  |     ^^^^^

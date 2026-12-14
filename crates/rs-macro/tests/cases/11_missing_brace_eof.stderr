@@ -1,0 +1,10 @@
+error: this file contains an unclosed delimiter
+ --> tests/cases/11_missing_brace_eof.rs:4:14
+  |
+1 | rs::prelude::component! {
+  |                         - unclosed delimiter
+2 |     Bad
+3 |     view { box { text { "x" } }
+  |          - unclosed delimiter
+4 | fn main() {}
+  |             ^
