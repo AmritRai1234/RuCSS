@@ -113,6 +113,8 @@ fn counter_fixture() -> CounterFixture {
         vec![text_hole(0), clickable_button(&["btn"], "Add")],
     ));
     let tpl = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root,
         style: ".counter{display:flex;flex-direction:column;gap:8px;padding:16px;width:280px;background:#232946;color:#fffffe}.value{font-size:32px}.btn{width:120px;height:36px;background:#4f46e5}",
         scope_id: "rs-counter-test0001",
@@ -244,7 +246,7 @@ fn if_toggle_100x_returns_to_baseline() {
     let mut holes = HoleSet::default();
     holes.if_conds.push(Rc::new(move || flag.get()));
     let bt = branch_text;
-    let branch_text_writer = bt.clone();
+    let branch_text_writer = bt;
     holes.texts.push(Rc::new(move || bt.get()));
     let then_tpl: &'static [TemplateNode] = Box::leak(Box::new(vec![TemplateNode::Element(el(
         "div",
@@ -268,6 +270,8 @@ fn if_toggle_100x_returns_to_baseline() {
     }));
     let holes = Rc::new(holes);
     let tpl = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: TemplateNode::Element(el(
             "div",
             &["root"],
@@ -401,16 +405,16 @@ fn for_fixture(n: u32) -> ForFixture {
         cur2.borrow().as_ref().map(|s| s.get()).unwrap_or_default()
     }));
     let rr = row_roots.clone();
-    let list2 = list.clone();
+    let list2 = list;
     holes.fors.push(Rc::new(move |ctx: &mut MountCtx, _parent| {
         let cur3 = current.clone();
         let rr2 = rr.clone();
-        let list3 = list2.clone();
+        let list3 = list2;
         ctx.mount_for_keyed(
             move || list3.get(),
             |it: &Item| it.id,
             move |cctx: &mut MountCtx, item: &Item| {
-                *cur3.borrow_mut() = Some(item.title.clone());
+                *cur3.borrow_mut() = Some(item.title);
                 let row_tpl_node = TemplateNode::Element(el("div", &["row"], vec![text_hole(0)]));
                 let parts = cctx.mount_fragment(&[row_tpl_node], cctx.parent);
                 *cur3.borrow_mut() = None;
@@ -421,6 +425,8 @@ fn for_fixture(n: u32) -> ForFixture {
         )
     }));
     let tpl = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: TemplateNode::Element(el("div", &["list"], vec![TemplateNode::For { id: 0 }])),
         style: ".list{display:flex;flex-direction:column}.row{height:20px}",
         scope_id: "rs-for-test0003",
@@ -428,7 +434,7 @@ fn for_fixture(n: u32) -> ForFixture {
     ForFixture {
         tpl,
         holes: Rc::new(holes),
-        items: list.clone(),
+        items: list,
     }
 }
 
@@ -583,12 +589,14 @@ fn props_memo_backed_exact_counters_and_passthrough_cost() {
     // Parent signal -> prop Memo -> child text hole (the D8 path:
     // child reads title.get()).
     let name = Signal::new("alpha".to_string());
-    let name_writer = name.clone();
+    let name_writer = name;
     let title: Memo<String> = Memo::new(move || name.get());
     let mut holes = HoleSet::default();
     holes.texts.push(Rc::new(move || title.get()));
     holes.texts.push(Rc::new(|| "literal".to_string()));
     let tpl = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: TemplateNode::Element(el("div", &["child"], vec![text_hole(0), text_hole(1)])),
         style: ".child{display:flex}",
         scope_id: "rs-props-test004",
@@ -639,6 +647,8 @@ fn props_memo_backed_exact_counters_and_passthrough_cost() {
     let mut holes2 = HoleSet::default();
     holes2.texts.push(Rc::new(|| "just a literal".to_string()));
     let tpl2 = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: TemplateNode::Element(el("div", &["child"], vec![text_hole(0)])),
         style: "",
         scope_id: "rs-props-test005",
@@ -696,6 +706,8 @@ fn dispatch_defers_mount_unmount_and_if_flip() {
             }));
     }
     let tpl = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: clickable_button(&["btn"], "go"),
         style: ".btn{width:100px;height:40px}",
         scope_id: "rs-disp-test0006",
@@ -760,6 +772,8 @@ fn dispatch_defers_mount_unmount_and_if_flip() {
             ar.set(true);
         }));
     let tpl_self = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: TemplateNode::Element(
             ElementTpl::new("div")
                 .with_classes(&["wrap"])
@@ -830,6 +844,8 @@ fn dispatch_defers_mount_unmount_and_if_flip() {
         aggregate(ctx.mount_fragment(nodes, ctx.parent), ctx.cells.clone())
     }));
     let tpl_flip = leak(Template {
+        #[cfg(feature = "hot-reload")]
+        dev: None,
         root: TemplateNode::Element(el(
             "div",
             &["wrap"],
@@ -875,6 +891,8 @@ fn scoped_card_conflict_computed_and_pixel() {
     rs_reactive::set_defer_flush(false);
     let card_tpl = |scope_id: &'static str, color: &str| {
         leak(Template {
+            #[cfg(feature = "hot-reload")]
+            dev: None,
             root: TemplateNode::Element(el("div", &["card"], vec![text_lit("x")])),
             style: Box::leak(
                 format!(".card{{width:120px;height:80px;background:{color}}}").into_boxed_str(),
@@ -961,6 +979,8 @@ fn keyframes_renamed_per_scope() {
     rs_reactive::set_defer_flush(false);
     let pulse_tpl = |scope_id: &'static str, end: &str| {
         leak(Template {
+            #[cfg(feature = "hot-reload")]
+            dev: None,
             root: TemplateNode::Element(el("div", &["p"], vec![])),
             style: Box::leak(
                 format!(
@@ -1024,6 +1044,8 @@ fn reload_keeps_scoped_and_interaction() {
     rs_reactive::set_defer_flush(false);
     let card_tpl = |scope_id: &'static str, color: &str| {
         leak(Template {
+            #[cfg(feature = "hot-reload")]
+            dev: None,
             root: TemplateNode::Element(el(
                 "div",
                 &["card"],

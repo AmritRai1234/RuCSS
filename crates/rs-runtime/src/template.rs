@@ -248,6 +248,7 @@ impl CtxCells {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
     pub fn from_pipeline(
         arena: &Rc<RefCell<NodeArena>>,
         input: &Rc<RefCell<InputDispatcher>>,
@@ -259,7 +260,7 @@ impl CtxCells {
         pending_mounts: &Rc<RefCell<Vec<PendingMount>>>,
         dispatching: &Rc<Cell<bool>>,
         dom_moves: &Rc<Cell<u64>>,
-        scoped_sink: &Rc<RefCell<Vec<(String, String, String)>>>,
+        #[allow(clippy::type_complexity)] scoped_sink: &Rc<RefCell<Vec<(String, String, String)>>>,
     ) -> Self {
         Self {
             arena: arena.clone(),

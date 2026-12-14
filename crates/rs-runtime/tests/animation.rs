@@ -75,7 +75,7 @@ fn class_signal(pipe: &Pipeline, btn: NodeId) -> rs_reactive::Signal<Vec<String>
     let sig = rs_reactive::Signal::new(vec!["btn".to_string()]);
     // Effect is a Copy arena handle (dropping it does not dispose
     // the subscription), so the hole lives for the test's runtime.
-    let _hole = pipe.bind_classes(btn, sig.clone());
+    let _hole = pipe.bind_classes(btn, sig);
     let _ = _hole;
     sig
 }
@@ -685,7 +685,7 @@ fn bench_1000_animated_nodes_persistent_buffers() {
     let mut sigs = Vec::new();
     for &c in &cells {
         let s = rs_reactive::Signal::new(vec!["cell".to_string()]);
-        holes.push(pipe.bind_classes(c, s.clone()));
+        holes.push(pipe.bind_classes(c, s));
         sigs.push(s);
     }
     // Effect handles are Copy arena ids: dropping them does not

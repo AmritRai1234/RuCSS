@@ -1106,7 +1106,7 @@ impl InputDispatcher {
     /// write the bound signal, and fire `on_input` (bubbling).
     fn commit_edit(&mut self, arena: &mut NodeArena, id: NodeId, new_text: String) {
         let (text_node, signal) = match self.fields.get(&id) {
-            Some(st) => (st.text_node, st.signal.clone()),
+            Some(st) => (st.text_node, st.signal),
             None => return,
         };
         arena.set_text(text_node, new_text.clone());
@@ -1328,7 +1328,7 @@ impl InputDispatcher {
         let ids: Vec<NodeId> = self.fields.keys().copied().collect();
         for id in ids {
             let (text_node, sig) = match self.fields.get(&id) {
-                Some(st) => (st.text_node, st.signal.clone()),
+                Some(st) => (st.text_node, st.signal),
                 None => continue,
             };
             let Some(sig) = sig else { continue };

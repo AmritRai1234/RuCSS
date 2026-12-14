@@ -166,7 +166,7 @@ fn thousand_static_nodes_untouched() {
     let mut pipe = Pipeline::new(a, rules);
     let sig = rs_reactive::Signal::new("hello".to_string());
     // Signal<String> is not Copy (only Copy when T is); clone the cheap handle.
-    let _hole = pipe.bind_text(dynamic, sig.clone());
+    let _hole = pipe.bind_text(dynamic, sig);
 
     let (outcome, _) = pipe.frame((280.0, 4000.0));
     assert_eq!(outcome, FrameOutcome::Drew);
@@ -271,7 +271,7 @@ fn class_hole_toggle_exact_numbers() {
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let classes = rs_reactive::Signal::new(vec!["btn".to_string()]);
-    let _hole = pipe.bind_classes(btn, classes.clone());
+    let _hole = pipe.bind_classes(btn, classes);
 
     let (outcome, _) = pipe.frame((280.0, 400.0));
     assert_eq!(outcome, FrameOutcome::Drew);
@@ -352,7 +352,7 @@ fn scaling_structural_flat_1k() {
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let sig = rs_reactive::Signal::new("hello".to_string());
-    let _hole = pipe.bind_text(dynamic, sig.clone());
+    let _hole = pipe.bind_text(dynamic, sig);
     let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
     assert_eq!(outcome, FrameOutcome::Drew, "initial frame");
     let shape0 = pipe.engine().shaping_runs();
@@ -434,7 +434,7 @@ fn scaling_wallclock_1k_10k_100k() {
         assert!(w.is_empty(), "{w:?}");
         let mut pipe = Pipeline::new(a, rules);
         let sig = rs_reactive::Signal::new("hello".to_string());
-        let _hole = pipe.bind_text(dynamic, sig.clone());
+        let _hole = pipe.bind_text(dynamic, sig);
         let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
         assert_eq!(outcome, FrameOutcome::Drew, "n={n} initial frame");
         let shape0 = pipe.engine().shaping_runs();

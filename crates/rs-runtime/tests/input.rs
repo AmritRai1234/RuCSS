@@ -90,7 +90,7 @@ fn build() -> Built {
     let clicks = Rc::new(RefCell::new(Vec::<String>::new()));
     let count = Rc::new(RefCell::new(0i32));
     let sig: Signal<String> = Signal::new("hi".to_string());
-    pipe.bind_field(field, sig.clone());
+    pipe.bind_field(field, sig);
 
     let c1 = clicks.clone();
     pipe.input.borrow_mut().on_click(btn, move |_ev| {

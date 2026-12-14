@@ -317,12 +317,12 @@ impl TextEngine {
                 None
             };
         self.cache.put(key, shaped);
-        if let Some((vreplay, vwidth)) = victim {
-            if let Some(widths) = self.replay_index.get_mut(&vreplay) {
-                widths.retain(|w| *w != vwidth);
-                if widths.is_empty() {
-                    self.replay_index.remove(&vreplay);
-                }
+        if let Some((vreplay, vwidth)) = victim
+            && let Some(widths) = self.replay_index.get_mut(&vreplay)
+        {
+            widths.retain(|w| *w != vwidth);
+            if widths.is_empty() {
+                self.replay_index.remove(&vreplay);
             }
         }
         let widths = self.replay_index.entry(replay).or_default();
@@ -390,12 +390,12 @@ impl TextEngine {
                 None => stale.push(width_bits),
             }
         }
-        if !stale.is_empty() {
-            if let Some(ws) = self.replay_index.get_mut(&replay) {
-                ws.retain(|w| !stale.contains(w));
-                if ws.is_empty() {
-                    self.replay_index.remove(&replay);
-                }
+        if !stale.is_empty()
+            && let Some(ws) = self.replay_index.get_mut(&replay)
+        {
+            ws.retain(|w| !stale.contains(w));
+            if ws.is_empty() {
+                self.replay_index.remove(&replay);
             }
         }
         hit
