@@ -91,6 +91,9 @@ static-self = "=0.1.2"
 syn = { version = "2", features = ["full", "parsing"] }
 quote = "1"
 proc-macro2 = "1"
+trybuild = "1.0.127"
+insta = "1.49.0"
+proc-macro-crate = "3.5.0"
 thiserror = "2"
 
 [profile.release]

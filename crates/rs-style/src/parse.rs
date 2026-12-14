@@ -22,8 +22,11 @@ use lightningcss::declaration::DeclarationBlock;
 use lightningcss::error::Error as CssError;
 use lightningcss::printer::PrinterOptions;
 use lightningcss::rules::CssRule;
+use lightningcss::selector::{Component, PseudoClass, Selector};
 use lightningcss::stylesheet::ParserOptions;
 use lightningcss::stylesheet::StyleSheet;
+use lightningcss::values::ident::Ident;
+use lightningcss::values::string::CowArcStr;
 
 use crate::computed::ComputedStyle;
 
@@ -216,11 +219,25 @@ pub fn parse_stylesheet(
     code: &str,
     filename: &str,
 ) -> (Vec<StyleRuleOwned>, Vec<CssWarning>, Vec<KeyframesRule>) {
+    parse_stylesheet_inner(code, filename, false)
+}
+
+fn parse_stylesheet_inner(
+    code: &str,
+    filename: &str,
+    css_modules: bool,
+) -> (Vec<StyleRuleOwned>, Vec<CssWarning>, Vec<KeyframesRule>) {
     let warnings = Arc::new(RwLock::new(Vec::new()));
     let options = ParserOptions {
         filename: filename.to_string(),
         error_recovery: true,
         warnings: Some(Arc::clone(&warnings)),
+        // Scoped styles (M8.1) parse with css_modules enabled so
+        // lightningcss recognizes `:global(...)`; the css-modules
+        // Config is never used for printing (renaming happens at
+        // print time in lightningcss, and we never print sheets),
+        // so author's class names stay verbatim.
+        css_modules: css_modules.then(lightningcss::css_modules::Config::default),
         ..Default::default()
     };
 
@@ -262,6 +279,229 @@ pub fn parse_stylesheet(
         &mut keyframes,
     );
     (rules, out, keyframes)
+}
+
+/// Stable per-component scope id (M8.1): `rs-<name-lower>-<16hex>`
+/// where the hex is FNV-1a-64 over the normalized source path +
+/// component name. Path separators are normalized (`\` → `/`)
+/// *before* hashing, so the id is identical on Windows and Linux
+/// for the same source file (snapshot/CI parity across platforms).
+/// The macro computes the same value from the invocation span's
+/// file (design §D4).
+pub fn scope_id_for(path: &str, component_name: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in normalized
+        .as_bytes()
+        .iter()
+        .chain(b"\n")
+        .chain(component_name.as_bytes())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("rs-{}-{:016x}", component_name.to_lowercase(), hash)
+}
+
+/// Parse `code` as a component-scoped stylesheet (M8.1):
+/// every compound selector in every rule gains `.<scope_id>`
+/// (including after combinators), `:not()`/`:is()`/`:where()`
+/// interiors are left untouched, `*` becomes `*.rs-…`, selector
+/// lists are scoped per selector (lists are already split at
+/// parse time), and `:global(...)` escapes scoping unscattered
+/// (its components are spliced in place of the pseudo-class —
+/// the matcher would never match a leftover `:global()`, and a
+/// scoped class must not land on the global compound).
+///
+/// `@keyframes` are renamed `<name>@<scope_id>` and references in
+/// `animation-name` / the `animation` shorthand are rewritten to
+/// match, so two components may both define `@keyframes pulse`
+/// without colliding (design gap 1).
+///
+/// The scope class is a real class component: specificity rises
+/// by (0,1,0) per compound, so scoped rules beat global rules of
+/// equal authoring — documented behavior (design gap 5).
+pub fn scope_stylesheet(
+    code: &str,
+    filename: &str,
+    scope_id: &str,
+) -> (Vec<StyleRuleOwned>, Vec<CssWarning>, Vec<KeyframesRule>) {
+    let (mut rules, warnings, mut keyframes) = parse_stylesheet_inner(code, filename, true);
+    let scope_class = Component::Class(Ident(CowArcStr::from(scope_id.to_string())));
+    for rule in &mut rules {
+        for sel in rule.selectors.0.iter_mut() {
+            *sel = scope_selector(sel.clone(), &scope_class);
+        }
+    }
+    // Rename keyframes + declaration references (only names this
+    // stylesheet actually defines; unknown names pass through,
+    // matching CSS's "missing @keyframes = inert" rule).
+    let rename: std::collections::HashMap<String, String> = keyframes
+        .iter()
+        .map(|k| (k.name.clone(), format!("{}@{}", k.name, scope_id)))
+        .collect();
+    for kf in &mut keyframes {
+        if let Some(new) = rename.get(&kf.name) {
+            kf.name = new.clone();
+        }
+    }
+    if !rename.is_empty() {
+        for rule in &mut rules {
+            for decl in &mut rule.declarations {
+                if decl.name == "animation-name" || decl.name == "animation" {
+                    decl.value = rename_animation_refs(&decl.value, &rename);
+                }
+            }
+        }
+    }
+    (rules, warnings, keyframes)
+}
+
+/// Rewrite animation-name tokens that match a renamed keyframe.
+/// Values are flattened declaration text (`pulse 1s ease-in`,
+/// `pulse, spin 2s`): a token is a maximal run outside
+/// parentheses at top level; only whole tokens equal to a defined
+/// name are replaced (timing/duration tokens never equal a bare
+/// keyframe name in practice, and `none`/`initial` pass through
+/// because they are not defined names here).
+fn rename_animation_refs(
+    value: &str,
+    rename: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut depth = 0i32;
+    let mut tok_start: Option<usize> = None;
+    let bytes = value.as_bytes();
+    let flush = |out: &mut String, start: usize, end: usize| {
+        let tok = &value[start..end];
+        match rename.get(tok) {
+            Some(new) => out.push_str(new),
+            None => out.push_str(tok),
+        }
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' | b' ' | b'\t' | b'\n' => {
+                if depth == 0
+                    && let Some(s) = tok_start.take()
+                {
+                    flush(&mut out, s, i);
+                }
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            _ => {
+                if depth == 0 && tok_start.is_none() {
+                    tok_start = Some(i);
+                }
+                i += 1;
+            }
+        }
+    }
+    if let Some(s) = tok_start {
+        flush(&mut out, s, value.len());
+    }
+    out
+}
+
+/// Scoped rewrite of one selector. Storage is match order
+/// (rightmost compound first; within a compound, components are
+/// kept in parse order — so the scope class belongs at the END
+/// of a compound's run in storage *before* that compound's
+/// combinator, except that lightningcss serializes a compound
+/// with a pseudo-class first... in practice the builder's
+/// `build` reorders simple selectors within a compound by its
+/// own cost rules; what matters for matching/specificity is
+/// that the scope class lands in the right compound. We rebuild
+/// via `Selector::from(vec)` with components in MATCH order,
+/// which the builder treats as parse order — i.e. the reverse:
+/// the builder's output storage is the reverse of its input
+/// compound order. So: feed compounds in reverse (leftmost
+/// storage-compound first), each compound's components
+/// reversed as well, and the builder re-derives storage.
+/// Verified against `iter_raw_match_order` dumps (M8.1 probe).
+fn scope_selector(sel: Selector<'static>, scope: &Component<'static>) -> Selector<'static> {
+    // Storage (match order): rightmost compound first; within a
+    // compound, components are in source order (probe: `.c:hover`
+    // stores `[.c, :hover]`). The builder reverses compound order
+    // into storage, so feed it parse order: compounds
+    // left-to-right, combinators between them, components in
+    // source order within each compound.
+    let storage: Vec<Component<'static>> = sel.iter_raw_match_order().cloned().collect();
+    let mut storage_compounds: Vec<Vec<Component<'static>>> = Vec::new();
+    let mut storage_combinators: Vec<lightningcss::selector::Combinator> = Vec::new();
+    let mut cur: Vec<Component<'static>> = Vec::new();
+    for c in storage {
+        match c {
+            Component::Combinator(k) => {
+                storage_combinators.push(k);
+                storage_compounds.push(std::mem::take(&mut cur));
+            }
+            other => cur.push(other),
+        }
+    }
+    storage_compounds.push(cur);
+    // Expand :global/:local per compound; pure-global compounds
+    // (every part came from :global()) get no scope class.
+    let mut expanded: Vec<Vec<Component<'static>>> = Vec::with_capacity(storage_compounds.len());
+    let mut pure_global: Vec<bool> = Vec::with_capacity(storage_compounds.len());
+    for comp in &storage_compounds {
+        let (parts, global) = expand_compound(comp);
+        pure_global.push(global);
+        expanded.push(parts);
+    }
+    for (parts, global) in expanded.iter_mut().zip(&pure_global) {
+        if !*global && !parts.is_empty() {
+            parts.push(scope.clone());
+        }
+    }
+    // Parse order: reverse compounds and combinators.
+    let mut feed: Vec<Component<'static>> = Vec::new();
+    let parse_combinators: Vec<_> = storage_combinators.iter().rev().copied().collect();
+    for (i, parts) in expanded.iter().rev().enumerate() {
+        if i > 0 {
+            feed.push(Component::Combinator(parse_combinators[i - 1]));
+        }
+        feed.extend(parts.iter().cloned());
+    }
+    Selector::from(feed)
+}
+
+/// Expand one compound: splice each `:global(inner)` /
+/// `:local(inner)` component's inner selector components in
+/// place (storage order within the inner selector). Returns
+/// the flattened parts and whether every part came from a
+/// `:global()` (a pure-global compound gets no scope class).
+/// `:not()`/`:is()`/`:where()` components are passed through
+/// untouched, so their interiors stay unscattered.
+fn expand_compound(parts: &[Component<'static>]) -> (Vec<Component<'static>>, bool) {
+    let mut out: Vec<Component<'static>> = Vec::new();
+    let mut saw_local = false;
+    for part in parts {
+        match part {
+            Component::NonTSPseudoClass(PseudoClass::Global { selector }) => {
+                out.extend(selector.iter_raw_match_order().cloned());
+            }
+            Component::NonTSPseudoClass(PseudoClass::Local { selector }) => {
+                saw_local = true;
+                out.extend(selector.iter_raw_match_order().cloned());
+            }
+            other => {
+                saw_local = true;
+                out.push(other.clone());
+            }
+        }
+    }
+    (out, !saw_local)
 }
 
 fn warning_from<'i>(
@@ -602,5 +842,147 @@ mod tests {
         let mut custom = std::collections::HashMap::new();
         custom.insert("--a".into(), "var(--a)".into());
         assert_eq!(resolve_vars("var(--a)", &custom), None);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use lightningcss::traits::ToCss;
+
+    fn scoped_css(css: &str, scope: &str) -> String {
+        let (rules, w, _kf) = scope_stylesheet(css, "scoped.css", scope);
+        assert!(w.is_empty(), "{w:?}");
+        rules
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {{ {} }}",
+                    r.selectors
+                        .to_css_string(lightningcss::printer::PrinterOptions::default())
+                        .unwrap(),
+                    r.declarations
+                        .iter()
+                        .map(|d| format!("{}: {}", d.name, d.value))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn scope_id_identical_for_windows_and_linux_paths() {
+        let win = scope_id_for(r"src\ui\Counter.rs", "Counter");
+        let lin = scope_id_for("src/ui/Counter.rs", "Counter");
+        assert_eq!(win, lin);
+        assert!(win.starts_with("rs-counter-"), "{win}");
+        assert_eq!(win.len(), "rs-counter-".len() + 16);
+        // Different files/components differ.
+        assert_ne!(win, scope_id_for("src/ui/Other.rs", "Counter"));
+        assert_ne!(win, scope_id_for("src/ui/Counter.rs", "Other"));
+    }
+
+    #[test]
+    fn every_compound_gets_scope_including_after_combinators() {
+        let out = scoped_css(".a .b > .c:hover + #d ~ * { color: red; }", "rs-x-1");
+        // Printer component order inside a compound follows the
+        // builder's cost ordering (`:hover.c` etc.); the contract
+        // is one scope class per compound + correct combinators.
+        assert_eq!(out.matches("rs-x-1").count(), 5, "{out}");
+        for frag in [".a", ".b", ".c", "#d"] {
+            assert!(out.contains(frag), "{out}");
+        }
+        assert!(out.contains('>'), "{out}");
+        assert!(out.contains('+'), "{out}");
+        assert!(out.contains('~'), "{out}");
+    }
+
+    #[test]
+    fn not_and_is_interiors_untouched() {
+        let out = scoped_css(".a:not(.x, .y) .b:is(.p .q) { color: red; }", "rs-x-1");
+        assert!(
+            out.contains(":not(.x, .y)"),
+            "not interior must stay unscattered: {out}"
+        );
+        // Only the two top compounds gain the scope class — the
+        // .b:is(...) compound gets one, interiors get none.
+        assert_eq!(out.matches("rs-x-1").count(), 2, "{out}");
+        assert!(out.contains(".b:is(.p .q).rs-x-1"), "{out}");
+    }
+
+    #[test]
+    fn universal_becomes_universal_with_scope() {
+        let out = scoped_css("* { margin: 0px; }", "rs-x-1");
+        // `*` + scope class: the storage drops the bare
+        // universal when another component is present, so this
+        // serializes as `.rs-x-1` — semantically `*.rs-x-1`.
+        assert!(out.contains(".rs-x-1"), "{out}");
+        assert_eq!(out.matches("rs-x-1").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn selector_list_scoped_per_selector() {
+        let out = scoped_css(".a, .b > .c { color: red; }", "rs-x-1");
+        assert!(out.contains(".a.rs-x-1"), "{out}");
+        assert!(out.contains(".b.rs-x-1 > .c.rs-x-1"), "{out}");
+    }
+
+    #[test]
+    fn global_escapes_scoping() {
+        let out = scoped_css(":global(.dark) .card { color: red; }", "rs-x-1");
+        assert_eq!(out, ".dark .card.rs-x-1 { color: red }");
+        // A compound mixing :global with a local part still gets
+        // scoped on the local part's compound (no scope on .dark).
+        let out2 = scoped_css(":global(.dark).card { color: red; }", "rs-x-1");
+        assert!(out2.contains(".dark.card.rs-x-1"), "{out2}");
+        assert_eq!(out2.matches("rs-x-1").count(), 1, "{out2}");
+    }
+
+    #[test]
+    fn keyframes_and_animation_refs_renamed_per_scope() {
+        let (rules, w, kfs) = scope_stylesheet(
+            "@keyframes pulse { from { opacity: 0; } to { opacity: 1; } } \
+             .a { animation-name: pulse; } \
+             .b { animation: pulse 1s ease-in infinite; } \
+             .c { animation-name: other; }",
+            "k.css",
+            "rs-x-1",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(kfs.len(), 1);
+        assert_eq!(kfs[0].name, "pulse@rs-x-1");
+        let decl = |sel: &str| -> String {
+            rules
+                .iter()
+                .find(|r| {
+                    r.selectors
+                        .to_css_string(lightningcss::printer::PrinterOptions::default())
+                        .unwrap()
+                        .contains(sel)
+                })
+                .unwrap()
+                .declarations
+                .iter()
+                .map(|d| d.value.clone())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(decl(".a"), "pulse@rs-x-1");
+        // lightningcss normalizes shorthand token order
+        // (name last); the rename is what we assert.
+        assert!(decl(".b").contains("pulse@rs-x-1"), "{}", decl(".b"));
+        // Undefined names pass through untouched.
+        assert_eq!(decl(".c"), "other");
+    }
+
+    #[test]
+    fn scoped_specificity_rises_by_one_class_per_compound() {
+        let (rules, _, _) = scope_stylesheet(".a .b { color: red; }", "s.css", "rs-x-1");
+        let spec = rules[0].selectors.0[0].specificity();
+        // .a .b = 2 classes; scoped = 2 classes + 2 scope classes.
+        // 2 author classes + 2 scope classes (a<<20|b<<10|c).
+        assert_eq!(spec, 0x1000, "{spec:x}");
     }
 }

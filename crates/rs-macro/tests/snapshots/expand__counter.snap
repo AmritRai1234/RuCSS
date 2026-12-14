@@ -1,0 +1,120 @@
+---
+source: crates/rs-macro/tests/expand.rs
+expression: text
+---
+#![feature(prelude_import)]
+extern crate std;
+#[prelude_import]
+use std::prelude::rust_2024::*;
+#[allow(non_camel_case_types)]
+pub struct Counter;
+impl ::rs::prelude::Component for Counter {
+    const NAME: &'static str = "Counter";
+}
+fn __rs_template_counter() -> &'static ::rs::runtime::template::Template {
+    static __RS_TPL: ::std::sync::OnceLock<::rs::runtime::template::Template> = ::std::sync::OnceLock::new();
+    __RS_TPL
+        .get_or_init(|| ::rs::runtime::template::Template {
+            root: ::rs::runtime::template::TemplateNode::Element(::rs::runtime::template::ElementTpl {
+                tag: "div",
+                id: ::std::option::Option::None,
+                classes: &["card"],
+                cond_classes: ::alloc::vec::Vec::new(),
+                class_hole: ::std::option::Option::None,
+                attrs: ::alloc::vec::Vec::new(),
+                events: ::alloc::vec::Vec::new(),
+                value_hole: ::std::option::Option::None,
+                children: ::alloc::boxed::box_assume_init_into_vec_unsafe(
+                    ::alloc::intrinsics::write_box_via_move(
+                        ::alloc::boxed::Box::new_uninit(),
+                        [
+                            ::rs::runtime::template::TemplateNode::Text(::rs::runtime::template::TextTpl {
+                                hole: ::std::option::Option::Some(0usize),
+                                literal: "",
+                            }),
+                            ::rs::runtime::template::TemplateNode::Element(::rs::runtime::template::ElementTpl {
+                                tag: "button",
+                                id: ::std::option::Option::None,
+                                classes: &["primary"],
+                                cond_classes: ::alloc::vec::Vec::new(),
+                                class_hole: ::std::option::Option::None,
+                                attrs: ::alloc::vec::Vec::new(),
+                                events: ::alloc::boxed::box_assume_init_into_vec_unsafe(
+                                    ::alloc::intrinsics::write_box_via_move(
+                                        ::alloc::boxed::Box::new_uninit(),
+                                        [("click", 0usize)],
+                                    ),
+                                ),
+                                value_hole: ::std::option::Option::None,
+                                children: ::alloc::boxed::box_assume_init_into_vec_unsafe(
+                                    ::alloc::intrinsics::write_box_via_move(
+                                        ::alloc::boxed::Box::new_uninit(),
+                                        [
+                                            ::rs::runtime::template::TemplateNode::Text(::rs::runtime::template::TextTpl {
+                                                hole: None,
+                                                literal: "Add",
+                                            }),
+                                        ],
+                                    ),
+                                ),
+                            }),
+                        ],
+                    ),
+                ),
+            }),
+            style: "\n        .card { display: flex; gap: 12px; padding: 16px; }\n        .primary { background: #4f46e5; }\n    ",
+            scope_id: "rs-counter-<HASH>",
+        })
+}
+impl Counter {
+    pub const __RS_LINE_MAPPED: bool = true;
+    pub const __RS_SCOPE: &str = "rs-counter-<HASH>";
+    pub fn __rs_mount_component(
+        __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+        __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+        __rs_props: (),
+        __rs_children: ::std::option::Option<::rs::runtime::template::FactoryHole>,
+    ) -> ::rs::runtime::template::Mounted {
+        let __rs_tpl: &'static ::rs::runtime::template::Template = __rs_template_counter();
+        __rs_ctx.register_styles(__rs_tpl);
+        let count = ::rs::reactive::Signal::new(0);
+        let __rs_saved_holes = __rs_ctx.holes.clone();
+        let __rs_saved_children = __rs_ctx.children.clone();
+        __rs_ctx.children = __rs_children;
+        let mut __rs_holes = ::rs::runtime::template::HoleSet::default();
+        {
+            let count = count;
+            __rs_holes.texts.push(::std::rc::Rc::new(move || (count.get()).to_string()));
+        }
+        __rs_holes
+            .events
+            .push(
+                ::std::rc::Rc::new(move |__rs_ev: &mut ::rs::runtime::input::Event| {
+                    #[allow(unused_mut)]
+                    {
+                        let mut count = count.clone();
+                        {
+                            let _ = count += 1;
+                        }
+                    }
+                }),
+            );
+        __rs_ctx.holes = ::std::rc::Rc::new(__rs_holes);
+        let __rs_m = __rs_ctx.mount(__rs_tpl, __rs_parent);
+        __rs_ctx.holes = __rs_saved_holes;
+        __rs_ctx.children = __rs_saved_children;
+        __rs_m
+    }
+    pub fn mount(
+        __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+        __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+    ) -> ::rs::runtime::template::Mounted {
+        Self::__rs_mount_component(
+            __rs_ctx,
+            __rs_parent,
+            (),
+            ::std::option::Option::None,
+        )
+    }
+}
+fn main() {}

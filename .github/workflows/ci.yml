@@ -51,7 +51,12 @@ jobs:
       # Scaling wall-clock bench (M6.1): structural flatness is asserted
       # in the debug suite above (scaling_structural_flat_1k); timing is
       # only meaningful in release, so it runs ignored locally and here.
+      # Generous bounds in CI (RS_BENCH_SCALE=3): tight wall-clock
+      # bounds flake on shared runners and teach people to ignore
+      # red. The tight local bounds (scale 1) stay in the test.
       - name: Scaling wall-clock bench (release, 1k/10k/100k)
+        env:
+          RS_BENCH_SCALE: "3"
         run: cargo test --release -p rs-runtime --test acceptance scaling_wallclock -- --ignored --nocapture
 
       # Feature-gate proof in CI too: a release build of the public

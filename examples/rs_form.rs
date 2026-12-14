@@ -26,6 +26,7 @@ use rs::platform::Session;
 use rs::prelude::*;
 
 component! {
+    Counter
     state count = 0;
     view {
         box.card {
@@ -123,25 +124,25 @@ fn main() {
 
     // Text field two-way binding (typing writes the signal).
     let name = Signal::new("type here".to_string());
-    pipe.bind_field(field, name.clone());
+    pipe.bind_field(field, name);
 
     // Handlers run inside ONE reactive batch per event phase
     // (input.rs bubble) — the signal write flushes at frame().
     let c = count;
-    pipe.input.on_click(btn, move |_ev| {
+    pipe.input.borrow_mut().on_click(btn, move |_ev| {
         c.update(|n| *n += 1);
     });
-    pipe.input.on_click(btn2, |_ev| {
+    pipe.input.borrow_mut().on_click(btn2, |_ev| {
         eprintln!("rs-form: disabled button fired (bug)");
     });
-    let n = name.clone();
-    pipe.input.on_input(field, move |ev| {
+    let n = name;
+    pipe.input.borrow_mut().on_input(field, move |ev| {
         let _ = ev;
         eprintln!("rs-form: field now {:?}", n.peek());
     });
     // Pointer press diagnostics on the primary button (hover/press
     // feel is the M6 visual check — keep the log one-liner honest).
-    pipe.input.on_pointer_press(btn, |_ev| {
+    pipe.input.borrow_mut().on_pointer_press(btn, |_ev| {
         let _ = MouseButton::Left;
         eprintln!("rs-form: button pressed");
     });

@@ -600,6 +600,7 @@ struct TrackCtx {
     pending: Vec<(SourceId, u64)>,
     /// Saved `pending` buffers for outer computations.
     saved: Vec<Vec<(SourceId, u64)>>,
+    saved_untracked: Vec<usize>,
     untracked_depth: usize,
 }
 
@@ -609,6 +610,7 @@ impl TrackCtx {
             stack: Vec::new(),
             pending: Vec::new(),
             saved: Vec::new(),
+            saved_untracked: Vec::new(),
             untracked_depth: 0,
         }
     }
@@ -623,6 +625,14 @@ fn run_tracked<R>(key: CompKey, f: impl FnOnce() -> R) -> Result<(R, Vec<(Source
         let pending = std::mem::take(&mut t.pending);
         t.saved.push(pending);
         t.stack.push(key);
+        // A computation ALWAYS tracks its own reads, even when it
+        // is created inside an enclosing `untracked(...)` (the
+        // M8.1 `if`/`for` branch mounts: the factory runs under
+        // `untracked`, but the branch's own hole effects must
+        // subscribe). Save/restore the depth around the run.
+        let saved_u = t.untracked_depth;
+        t.saved_untracked.push(saved_u);
+        t.untracked_depth = 0;
     });
     let result = f();
     let result: Option<R> = Some(result);
@@ -632,6 +642,7 @@ fn run_tracked<R>(key: CompKey, f: impl FnOnce() -> R) -> Result<(R, Vec<(Source
     let sources = TRACK.with(|t| {
         let mut t = t.borrow_mut();
         t.stack.pop();
+        t.untracked_depth = t.saved_untracked.pop().unwrap_or(0);
         let pending = std::mem::take(&mut t.pending);
         t.pending = t.saved.pop().unwrap_or_default();
         pending
@@ -855,6 +866,7 @@ impl Drop for RuntimeGuard {
             t.stack.clear();
             t.pending.clear();
             t.saved.clear();
+            t.saved_untracked.clear();
             t.untracked_depth = 0;
         });
         let previous = self.previous.take();
@@ -871,6 +883,13 @@ pub fn install_runtime() -> RuntimeGuard {
         *slot = Some(Runtime::new());
         RuntimeGuard { previous }
     })
+}
+
+/// The currently-entered scope id, if any — the token
+/// `ScopeGuard::enter` returns (M8.1 mount path reads it to pair
+/// `leave` around branch/row mounts driven from parent effects).
+pub fn current_scope_id() -> Option<usize> {
+    with_runtime(|rt| rt.current_scope).unwrap_or(None)
 }
 
 /// RAII scope: computations created while it lives belong to it;
@@ -910,8 +929,59 @@ pub fn scope() -> ScopeGuard {
 
 impl ScopeGuard {
     /// Membership test: is this guard still the live scope?
+    /// (M8.1: reflects enter/leave/dispose state — false after
+    /// `dispose`; `enter` re-activates a guard that was left.)
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Enter this scope: computations created until the matching
+    /// `leave` register here instead of the enclosing scope.
+    /// Returns the previously current scope id (opaque token) to
+    /// hand back to `leave`.
+    ///
+    /// Why: template `if`/`for` branches are (re)mounted from
+    /// inside a *driver effect* whose tracked scope is the parent.
+    /// Without enter/leave, branch effects would register to the
+    /// parent and leak across branch swaps. The builder calls:
+    /// `let prev = branch_scope.enter(); …mount…; branch_scope.leave(prev);`
+    /// `enter` on a disposed guard is a no-op returning `None`.
+    pub fn enter(&mut self) -> Option<usize> {
+        if !self.active {
+            return None;
+        }
+        let id = self.id;
+        let generation = self.generation;
+        with_runtime(|rt| {
+            let alive = rt
+                .scopes
+                .get(id)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.generation == generation);
+            if !alive {
+                return None;
+            }
+            let prev = rt.current_scope;
+            rt.current_scope = Some(id);
+            prev
+        })
+        .expect("RuSS reactive: enter() outside a runtime")
+    }
+
+    /// Leave a scope entered with `enter`: restore the scope that
+    /// was current before it, but only if this guard is still the
+    /// current scope (nested mounts unwind LIFO; a mismatched leave
+    /// must not clobber an outer scope's restoration).
+    pub fn leave(&mut self, prev: Option<usize>) {
+        if !self.active {
+            return;
+        }
+        let id = self.id;
+        with_runtime(|rt| {
+            if rt.current_scope == Some(id) {
+                rt.current_scope = prev;
+            }
+        });
     }
 
     /// Dispose now (idempotent; `Drop` does the same).
@@ -1155,12 +1225,22 @@ fn execute_effect_free_fn(key: CompKey) -> bool {
 /// `peek()` reads without subscribing; `set(v)` writes and notifies
 /// only dependents — and only if `v != current` (equal writes are
 /// completely silent: no counters move, no effects run).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Signal<T> {
     key: SignalKey,
     _marker: PhantomData<*mut ()>,
     _value: PhantomData<fn() -> T>,
 }
+
+// Manual Clone+Copy (M8.2): the derived impls would wrongly
+// require `T: Copy`; every field is itself Copy for all T, so
+// the handle is Clone+Copy unconditionally (decisions Q1).
+impl<T> Clone for Signal<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Signal<T> {}
 
 impl<T> Signal<T> {
     pub fn new(value: T) -> Self
@@ -1212,6 +1292,45 @@ impl<T> Signal<T> {
                 .clone()
         })
         .expect("RuSS reactive: Signal::peek outside a runtime")
+    }
+
+    /// Borrow the current value as `&T` inside `f`, without
+    /// cloning it (M8.2 reviewer item: reading a `Signal<String>`
+    /// via `get()` clones the whole String on every read; text
+    /// holes and `value(draft)` should not pay that per frame).
+    ///
+    /// Subscribes like [`Signal::get`] (the version is tracked
+    /// before `f` runs). The closure runs while the runtime cell
+    /// is borrowed, so `f` must NOT call any other reactive API
+    /// (signal reads/writes, `Effect::new`, …) — that re-entry
+    /// panics on the `RefCell` borrow, same as calling reactive
+    /// APIs from inside a memo computation that holds state.
+    /// Derived values that need owned data should return them
+    /// from `f` (e.g. `|s| s.len()`, `|s| s.chars().count()`);
+    /// storing the `&T` past the call is a borrow-checker error.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R
+    where
+        T: 'static,
+    {
+        let version = with_runtime(|rt| {
+            let cell = rt
+                .signal_cell(self.key)
+                .expect("RuSS reactive: stale Signal handle (scope disposed?)");
+            cell.version
+        })
+        .expect("RuSS reactive: Signal::with outside a runtime");
+        track_read(SourceId::Signal(self.key), version);
+        with_runtime(|rt| {
+            let cell = rt
+                .signal_cell(self.key)
+                .expect("RuSS reactive: stale Signal handle (scope disposed?)");
+            let value = cell
+                .value
+                .downcast_ref::<T>()
+                .expect("RuSS reactive: Signal type mismatch");
+            f(value)
+        })
+        .expect("RuSS reactive: Signal::with outside a runtime")
     }
 
     /// Write `value`. Returns `true` if the value changed (and
@@ -1308,11 +1427,68 @@ where
 /// subscribes the running computation. If a recomputation produces an
 /// equal value (via [`Memo::new_with`]'s equality), dependents are not
 /// notified and do not re-run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Memo<T> {
     key: CompKey,
     _marker: PhantomData<*mut ()>,
     _value: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Memo<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Memo<T> {}
+
+impl<T> Memo<T>
+where
+    T: Clone + PartialEq + 'static,
+{
+    /// A memo whose value is a signal handle's current value,
+    /// created WITHOUT running a computation (`memo_runs` does
+    /// not move): the memo starts Dirty, settles on first read by
+    /// evaluating `read` there, and thereafter recomputes exactly
+    /// when the signal changes. This is the D8 `Signal<T>` prop
+    /// pass-through — one uniform handle type for the child,
+    /// none of the eager `Memo::new` cost for a handle that is
+    /// already reactive. (A lazy memo cannot be built with
+    /// `Memo::new`: its `build` computes eagerly, so its first
+    /// `run_memo_free` would count.)
+    pub fn const_from_signal<S, F>(signal: S, mut read: F) -> Self
+    where
+        S: 'static,
+        F: FnMut(&S) -> T + 'static,
+    {
+        let erased: BoxFnMut = Box::new(move || Box::new(read(&signal)) as Erased);
+        let key = with_runtime(|rt| {
+            let key = rt.alloc_comp(CompKind::Memo {
+                compute: erased,
+                value: None,
+                equal: Some(Rc::new(|a: &dyn Any, b: &dyn Any| {
+                    match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    }
+                })),
+            });
+            if let Some(scope_id) = rt.current_scope
+                && let Some(Some(scope)) = rt.scopes.get_mut(scope_id)
+            {
+                scope.computations.push(key);
+            }
+            // alloc_comp starts Dirty; restated so the
+            // settle-on-first-read contract is local, not
+            // inherited by accident.
+            key
+        })
+        .expect("RuSS reactive: Memo::const_from_signal outside a runtime");
+        Self {
+            key,
+            _marker: PhantomData,
+            _value: PhantomData,
+        }
+    }
 }
 
 impl<T> Memo<T>
@@ -1425,6 +1601,47 @@ where
         T: Clone + 'static,
     {
         untracked(|| self.get())
+    }
+
+    /// Borrow the settled value as `&T` inside `f` without
+    /// cloning (the memo counterpart of [`Signal::with`]).
+    /// Subscribes like [`Memo::get`]. Same re-entrancy rule:
+    /// `f` runs with the runtime cell borrowed and must not
+    /// call other reactive APIs.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R
+    where
+        T: Clone + PartialEq + 'static,
+    {
+        settle_memo_free(self.key);
+        let (version, has_value) = with_runtime(|rt| {
+            let c = rt
+                .comp(self.key)
+                .expect("RuSS reactive: stale Memo handle (scope disposed?)");
+            let has = matches!(&c.kind, CompKind::Memo { value: Some(_), .. });
+            (c.version, has)
+        })
+        .expect("RuSS reactive: Memo::with outside a runtime");
+        if !has_value {
+            panic!("RuSS reactive: memo has no value (its computation panicked — see panics())");
+        }
+        track_read(SourceId::Memo(self.key), version);
+        with_runtime(|rt| {
+            let c = rt
+                .comp(self.key)
+                .expect("RuSS reactive: stale Memo handle (scope disposed?)");
+            match &c.kind {
+                CompKind::Memo { value: Some(v), .. } => {
+                    let value = v
+                        .downcast_ref::<T>()
+                        .expect("RuSS reactive: Memo type mismatch");
+                    f(value)
+                }
+                _ => panic!(
+                    "RuSS reactive: memo has no value (its computation panicked — see panics())"
+                ),
+            }
+        })
+        .expect("RuSS reactive: Memo::with outside a runtime")
     }
 }
 
@@ -1616,6 +1833,80 @@ mod tests {
         assert_eq!(stats().live_subscriptions, baseline, "scope leak");
         // Writing after disposal: no zombie effect runs.
         s.set(2);
+        assert_eq!(stats().live_subscriptions, baseline);
+    }
+
+    #[test]
+    fn scope_enter_leave_registers_to_fresh_scope_from_inside_effect() {
+        // M8.1: a branch (re)mounted from inside an effect must
+        // register its effects to the FRESH scope, not the
+        // enclosing (driver) scope; disposing the fresh scope
+        // removes every subscription it gained, driver untouched.
+        let _g = fresh();
+        let gate = Signal::new(false);
+        let branch_sig = Signal::new(0);
+        let baseline = stats().live_subscriptions;
+        let runs = Rc::new(Cell::new(0));
+        let stored: Rc<std::cell::RefCell<Option<ScopeGuard>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let r2 = runs.clone();
+        let st2 = stored.clone();
+        let _driver = Effect::new(move || {
+            if !gate.get() {
+                return;
+            }
+            // Mount branch: fresh guard, enter → create effects →
+            // leave; guard kept alive in `stored` for disposal.
+            let mut guard = scope();
+            let prev = guard.enter();
+            let r3 = r2.clone();
+            let _e = Effect::new(move || {
+                r3.set(r3.get() + 1);
+                let _ = branch_sig.get();
+            });
+            guard.leave(prev);
+            *st2.borrow_mut() = Some(guard);
+        });
+        gate.set(true);
+        assert!(runs.get() >= 1, "branch effect ran on mount");
+        assert!(
+            stats().live_subscriptions > baseline + 1,
+            "driver + branch subscriptions live"
+        );
+        // Dispose the branch scope only.
+        stored.borrow_mut().take().expect("guard stored").dispose();
+        assert_eq!(
+            stats().live_subscriptions,
+            baseline + 1,
+            "only the driver (gate) subscription remains"
+        );
+        let before = runs.get();
+        branch_sig.set(42);
+        assert_eq!(runs.get(), before, "disposed branch effect must not run");
+    }
+
+    #[test]
+    fn scope_enter_leave_nested_restores_lifo() {
+        let _g = fresh();
+        let s = Signal::new(0);
+        let baseline = stats().live_subscriptions;
+        let mut a = scope();
+        let mut b = scope();
+        // b is current (created last). Enter a, then b, leave both.
+        let prev_a = a.enter();
+        let _ea = Effect::new(move || {
+            let _ = s.get();
+        });
+        let prev_b = b.enter();
+        let _eb = Effect::new(move || {
+            let _ = s.get();
+        });
+        b.leave(prev_b);
+        a.leave(prev_a);
+        // Both scopes still own one subscription each.
+        assert_eq!(stats().live_subscriptions, baseline + 2);
+        b.dispose();
+        a.dispose();
         assert_eq!(stats().live_subscriptions, baseline);
     }
 
@@ -1852,6 +2143,57 @@ mod tests {
         assert_eq!(sum.get(), 30);
     }
 
+    /// M8.2 regression test: an effect created inside `untracked` or `batch`
+    /// still tracks its own reads afterwards. Before the `run_tracked`
+    /// save/reset/restore fix, `untracked_depth` leaked into nested
+    /// `Effect::new` runs, so branch/row effects subscribed to nothing.
+    #[test]
+    fn run_tracked_tracks_own_reads_inside_untracked_and_batch() {
+        // Inside untracked: the effect's factory runs under untracked(),
+        // but the effect itself must subscribe to its own reads.
+        let _g = fresh();
+        let s = Signal::new(1);
+        let runs = Rc::new(Cell::new(0));
+        let seen = Rc::new(Cell::new(0));
+        let (r2, seen2) = (runs.clone(), seen.clone());
+        untracked(|| {
+            let _e = Effect::new(move || {
+                r2.set(r2.get() + 1);
+                seen2.set(s.get());
+            });
+        });
+        assert_eq!(seen.get(), 1, "effect ran once at creation");
+        s.set(5);
+        assert_eq!(
+            runs.get(),
+            2,
+            "effect re-subscribed and re-ran after untracked"
+        );
+        assert_eq!(seen.get(), 5);
+
+        // Inside batch: same guarantee — batch groups writes but must not
+        // suppress an effect's own read tracking.
+        let _g2 = fresh();
+        let s2 = Signal::new(10);
+        let runs2 = Rc::new(Cell::new(0));
+        let seen2b = Rc::new(Cell::new(0));
+        let (r3, seen3) = (runs2.clone(), seen2b.clone());
+        batch(|| {
+            let _e = Effect::new(move || {
+                r3.set(r3.get() + 1);
+                seen3.set(s2.get());
+            });
+        });
+        assert_eq!(seen2b.get(), 10, "batch effect ran once at creation");
+        s2.set(20);
+        assert_eq!(
+            runs2.get(),
+            2,
+            "batch effect re-ran after its own read changed"
+        );
+        assert_eq!(seen2b.get(), 20);
+    }
+
     #[test]
     fn add_assign_sugar_on_copy_handle() {
         let _g = fresh();
@@ -1943,5 +2285,86 @@ mod tests {
             assert_eq!(stats().signal_writes, 1);
         }
         assert_eq!(stats().signal_writes, 1, "outer runtime restored");
+    }
+
+    #[test]
+    fn signal_with_borrows_tracks_and_sees_updates() {
+        let _g = fresh();
+        set_defer_flush(false);
+        let s = Signal::new("hello".to_string());
+        // Borrow without cloning: lengths and slices read in place.
+        assert_eq!(s.with(|v| v.len()), 5);
+        assert_eq!(s.with(|v| v[1..3].to_string()), "el");
+        // with() subscribes like get(): an effect reading through
+        // it re-runs on write, and ONLY on a real change.
+        let seen = Rc::new(RefCell::new(String::new()));
+        let seen2 = seen.clone();
+        let s3 = s;
+        let _e = Effect::new(move || {
+            *seen2.borrow_mut() = s3.with(|v| v.to_uppercase());
+        });
+        assert_eq!(seen.borrow().as_str(), "HELLO");
+        let before = stats();
+        s.set("world".to_string());
+        assert_eq!(seen.borrow().as_str(), "WORLD");
+        assert_eq!(stats().effect_runs - before.effect_runs, 1);
+        s.set("world".to_string()); // equal write: silent
+        assert_eq!(stats().effect_runs - before.effect_runs, 1);
+        // untracked() suppresses the subscription, as with get().
+        let runs = Rc::new(Cell::new(0));
+        let runs2 = runs.clone();
+        let s4 = s;
+        let _e2 = Effect::new(move || {
+            runs2.set(runs2.get() + 1);
+            let _ = untracked(|| s4.with(|v| v.len()));
+        });
+        s.set("again".to_string());
+        assert_eq!(runs.get(), 1, "untracked with() must not subscribe");
+    }
+
+    #[test]
+    fn memo_const_from_signal_is_lazy_and_tracks() {
+        // D8 Signal-prop pass-through: creating the memo must
+        // not run a computation; first read settles it once,
+        // later writes recompute through the signal.
+        let _g = fresh();
+        set_defer_flush(false);
+        let s = Signal::new(3i32);
+        let before = stats();
+        let m = Memo::const_from_signal(s, |s: &Signal<i32>| s.get());
+        assert_eq!(
+            stats().memo_runs,
+            before.memo_runs,
+            "no eager run at creation"
+        );
+        assert_eq!(m.get(), 3);
+        assert_eq!(
+            stats().memo_runs - before.memo_runs,
+            1,
+            "settles once on first read"
+        );
+        let seen = Rc::new(Cell::new(0i32));
+        let seen2 = seen.clone();
+        let _e = Effect::new(move || seen2.set(m.get()));
+        s.set(4);
+        assert_eq!(seen.get(), 4);
+    }
+
+    #[test]
+    fn memo_with_borrows_and_tracks() {
+        let _g = fresh();
+        set_defer_flush(false);
+        let s = Signal::new("abc".to_string());
+        let s2 = s;
+        let m = Memo::new(move || s2.get() + "d");
+        assert_eq!(m.with(|v| v.len()), 4);
+        let seen = Rc::new(Cell::new(0usize));
+        let seen2 = seen.clone();
+        let _e = Effect::new(move || {
+            seen2.set(m.with(|v| v.len()));
+        });
+        assert_eq!(seen.get(), 4);
+        s.set("longer".to_string());
+        assert_eq!(seen.get(), 7);
     }
 }

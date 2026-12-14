@@ -16,6 +16,7 @@ pub mod paint;
 pub mod pipeline;
 pub mod restyle;
 pub mod selector_match;
+pub mod template;
 pub mod tree;
 
 pub use cascade::compute_styles;
@@ -28,6 +29,10 @@ pub use paint::{PaintCache, paint_snapshot};
 pub use pipeline::{FrameOutcome, Pipeline};
 pub use restyle::{RestyleStats, apply_styles, apply_styles_with_stats, union_dirty};
 pub use rs_style::Cursor as CssCursor;
+pub use template::{
+    AttrVal, CtxCells, ElementTpl, HoleSet, MountCtx, Mounted, Template, TemplateNode, TextTpl,
+    aggregate, apply_pending,
+};
 pub use tree::{LayoutTree, TreeLayout};
 
 /// Borrowed node reference (arena + id) used by selector matching.

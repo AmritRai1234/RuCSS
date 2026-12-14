@@ -1,0 +1,5 @@
+error: component!: `children` slot used more than once — a component may declare the children slot only once
+ --> tests/cases/07_duplicate_children.rs:3:27
+  |
+3 |     view { box { children children } }
+  |                           ^^^^^^^^

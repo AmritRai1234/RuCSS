@@ -77,6 +77,7 @@ fn main() {
         "RuSS M2: rs-layout — CSS + Taffy + paint snapshot (text arrives M3, component! is a stub until M8)."
     );
     rs::prelude::component! {
+    Counter
         state count = 0;
         view { box.card { text { count } } }
         style { .card { display: flex; } }

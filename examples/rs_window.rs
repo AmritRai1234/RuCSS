@@ -7,6 +7,7 @@
 use rs::prelude::*;
 
 component! {
+    Counter
     state count = 0;
     view {
         box.card {

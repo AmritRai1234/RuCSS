@@ -1,0 +1,5 @@
+error: component!: handler `on_click` must be a closure (`|| …` or `|ev| …`), not an arbitrary expression
+ --> tests/cases/05_non_closure_handler.rs:4:34
+  |
+4 |     view { box { button on_click(f) { "x" } } }
+  |                                  ^

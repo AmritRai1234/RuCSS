@@ -198,7 +198,7 @@ impl App {
             let cursor = {
                 let pipe = &session.pipeline;
                 let a = pipe.arena_ref();
-                pipe.input.cursor_for_hover(&a, pipe.styles())
+                pipe.input.borrow().cursor_for_hover(&a, pipe.styles())
             };
             window.set_cursor(cursor_icon(cursor));
             // M7: while animations are live, keep drawing at
@@ -223,7 +223,7 @@ impl App {
         // it). Fall back to (0,0) before any move.
         self.session
             .as_ref()
-            .and_then(|s| s.pipeline.input.pointer_position())
+            .and_then(|s| s.pipeline.input.borrow().pointer_position())
             .unwrap_or((0.0, 0.0))
     }
 
@@ -236,7 +236,7 @@ impl App {
             return;
         };
         let _ = session.pipeline.dispatch(ev);
-        self.blink_armed = session.pipeline.input.blink_active();
+        self.blink_armed = session.pipeline.input.borrow().blink_active();
     }
 
     /// Loop wake scheduling (M6 blink + M7 animations): the loop

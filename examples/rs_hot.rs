@@ -240,6 +240,7 @@ fn main() {
         css_path.display()
     );
     rs::prelude::component! {
+    Counter
         state count = 0;
         view { box.card { text { count } } }
         style { .card { display: block; } }

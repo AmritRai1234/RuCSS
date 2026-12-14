@@ -1,0 +1,338 @@
+---
+source: crates/rs-macro/tests/expand.rs
+expression: text
+---
+#![feature(prelude_import)]
+extern crate std;
+#[prelude_import]
+use std::prelude::rust_2024::*;
+#[allow(non_camel_case_types)]
+pub struct Label;
+impl ::rs::prelude::Component for Label {
+    const NAME: &'static str = "Label";
+}
+pub struct LabelProps {
+    pub text: ::rs::reactive::Memo<String>,
+}
+#[automatically_derived]
+impl ::core::clone::Clone for LabelProps {
+    #[inline]
+    fn clone(&self) -> LabelProps {
+        LabelProps {
+            text: ::core::clone::Clone::clone(&self.text),
+        }
+    }
+}
+fn __rs_template_label() -> &'static ::rs::runtime::template::Template {
+    static __RS_TPL: ::std::sync::OnceLock<::rs::runtime::template::Template> = ::std::sync::OnceLock::new();
+    __RS_TPL
+        .get_or_init(|| ::rs::runtime::template::Template {
+            root: ::rs::runtime::template::TemplateNode::Element(::rs::runtime::template::ElementTpl {
+                tag: "div",
+                id: ::std::option::Option::None,
+                classes: &[],
+                cond_classes: ::alloc::vec::Vec::new(),
+                class_hole: ::std::option::Option::None,
+                attrs: ::alloc::vec::Vec::new(),
+                events: ::alloc::vec::Vec::new(),
+                value_hole: ::std::option::Option::None,
+                children: ::alloc::boxed::box_assume_init_into_vec_unsafe(
+                    ::alloc::intrinsics::write_box_via_move(
+                        ::alloc::boxed::Box::new_uninit(),
+                        [
+                            ::rs::runtime::template::TemplateNode::Text(::rs::runtime::template::TextTpl {
+                                hole: ::std::option::Option::Some(0usize),
+                                literal: "",
+                            }),
+                        ],
+                    ),
+                ),
+            }),
+            style: " .x { color: red; } ",
+            scope_id: "rs-label-<HASH>",
+        })
+}
+impl Label {
+    pub const __RS_LINE_MAPPED: bool = true;
+    pub const __RS_SCOPE: &str = "rs-label-<HASH>";
+    pub fn __rs_mount_component(
+        __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+        __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+        __rs_props: LabelProps,
+        __rs_children: ::std::option::Option<::rs::runtime::template::FactoryHole>,
+    ) -> ::rs::runtime::template::Mounted {
+        let __rs_tpl: &'static ::rs::runtime::template::Template = __rs_template_label();
+        __rs_ctx.register_styles(__rs_tpl);
+        let text = __rs_props.text;
+        let __rs_saved_holes = __rs_ctx.holes.clone();
+        let __rs_saved_children = __rs_ctx.children.clone();
+        __rs_ctx.children = __rs_children;
+        let mut __rs_holes = ::rs::runtime::template::HoleSet::default();
+        {
+            let text = text;
+            __rs_holes.texts.push(::std::rc::Rc::new(move || (text.get()).to_string()));
+        }
+        __rs_ctx.holes = ::std::rc::Rc::new(__rs_holes);
+        let __rs_m = __rs_ctx.mount(__rs_tpl, __rs_parent);
+        __rs_ctx.holes = __rs_saved_holes;
+        __rs_ctx.children = __rs_saved_children;
+        __rs_m
+    }
+}
+#[allow(non_camel_case_types)]
+pub struct Demo;
+impl ::rs::prelude::Component for Demo {
+    const NAME: &'static str = "Demo";
+}
+fn __rs_template_demo() -> &'static ::rs::runtime::template::Template {
+    static __RS_TPL: ::std::sync::OnceLock<::rs::runtime::template::Template> = ::std::sync::OnceLock::new();
+    __RS_TPL
+        .get_or_init(|| ::rs::runtime::template::Template {
+            root: ::rs::runtime::template::TemplateNode::Element(::rs::runtime::template::ElementTpl {
+                tag: "div",
+                id: ::std::option::Option::None,
+                classes: &[],
+                cond_classes: ::alloc::vec::Vec::new(),
+                class_hole: ::std::option::Option::None,
+                attrs: ::alloc::vec::Vec::new(),
+                events: ::alloc::vec::Vec::new(),
+                value_hole: ::std::option::Option::None,
+                children: ::alloc::boxed::box_assume_init_into_vec_unsafe(
+                    ::alloc::intrinsics::write_box_via_move(
+                        ::alloc::boxed::Box::new_uninit(),
+                        [
+                            ::rs::runtime::template::TemplateNode::Component {
+                                id: 0usize,
+                            },
+                            ::rs::runtime::template::TemplateNode::If {
+                                id: 0usize,
+                            },
+                            ::rs::runtime::template::TemplateNode::For {
+                                id: 0usize,
+                            },
+                        ],
+                    ),
+                ),
+            }),
+            style: " .x { color: blue; } ",
+            scope_id: "rs-demo-<HASH>",
+        })
+}
+impl Demo {
+    pub const __RS_LINE_MAPPED: bool = true;
+    pub const __RS_SCOPE: &str = "rs-demo-<HASH>";
+    pub fn __rs_mount_component(
+        __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+        __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+        __rs_props: (),
+        __rs_children: ::std::option::Option<::rs::runtime::template::FactoryHole>,
+    ) -> ::rs::runtime::template::Mounted {
+        let __rs_tpl: &'static ::rs::runtime::template::Template = __rs_template_demo();
+        __rs_ctx.register_styles(__rs_tpl);
+        let flag = ::rs::reactive::Signal::new(true);
+        let items: ::rs::reactive::Signal<Vec<(i32, &str)>> = ::rs::reactive::Signal::new(
+            ::alloc::boxed::box_assume_init_into_vec_unsafe(
+                ::alloc::intrinsics::write_box_via_move(
+                    ::alloc::boxed::Box::new_uninit(),
+                    [(1, "one")],
+                ),
+            ),
+        );
+        let __rs_saved_holes = __rs_ctx.holes.clone();
+        let __rs_saved_children = __rs_ctx.children.clone();
+        __rs_ctx.children = __rs_children;
+        let mut __rs_holes = ::rs::runtime::template::HoleSet::default();
+        __rs_holes
+            .components
+            .push(
+                ::std::rc::Rc::new(|
+                    _ctx: &mut ::rs::runtime::template::MountCtx,
+                    _p: ::std::option::Option<::rs::runtime::node::NodeId>,
+                | -> ::rs::runtime::template::Mounted {
+                    {
+                        ::core::panicking::panic_fmt(
+                            format_args!(
+                                "RuSS component!: internal hole placeholder reached",
+                            ),
+                        );
+                    }
+                }),
+            );
+        let text = ::rs::reactive::Signal::new("hi");
+        __rs_holes.components[0usize] = ::std::rc::Rc::new(move |
+            __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+            __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+        | -> ::rs::runtime::template::Mounted {
+            let __rs_children = {
+                let __rs_child_nodes: ::std::vec::Vec<
+                    ::rs::runtime::template::TemplateNode,
+                > = ::alloc::vec::Vec::new();
+                ::std::option::Option::Some(
+                    ::std::rc::Rc::new(move |
+                        __rs_cctx: &mut ::rs::runtime::template::MountCtx,
+                        __rs_cparent: ::std::option::Option<::rs::runtime::node::NodeId>,
+                    | -> ::rs::runtime::template::Mounted {
+                        __rs_cctx
+                            .with_scope_class(
+                                ::std::option::Option::Some(
+                                    ::std::string::ToString::to_string(
+                                        "rs-demo-<HASH>",
+                                    ),
+                                ),
+                                |__rs_c2| {
+                                    let __rs_cm = __rs_c2
+                                        .mount_fragment(&__rs_child_nodes, __rs_cparent);
+                                    ::rs::runtime::template::aggregate(
+                                        __rs_cm,
+                                        __rs_c2.cells.clone(),
+                                    )
+                                },
+                            )
+                    }) as ::rs::runtime::template::FactoryHole,
+                )
+            };
+            let __rs_props = LabelProps { text };
+            Label::__rs_mount_component(__rs_ctx, __rs_parent, __rs_props, __rs_children)
+        });
+        __rs_holes
+            .ifs
+            .push(
+                ::std::rc::Rc::new(|
+                    _ctx: &mut ::rs::runtime::template::MountCtx,
+                    _p: ::std::option::Option<::rs::runtime::node::NodeId>,
+                | -> ::rs::runtime::template::Mounted {
+                    {
+                        ::core::panicking::panic_fmt(
+                            format_args!(
+                                "RuSS component!: internal hole placeholder reached",
+                            ),
+                        );
+                    }
+                }),
+            );
+        __rs_holes.if_conds.push(::std::rc::Rc::new(|| false));
+        {
+            let flag = flag;
+            __rs_holes.if_conds[0usize] = ::std::rc::Rc::new(move || -> bool {
+                flag.get()
+            });
+        }
+        __rs_holes.ifs[0usize] = ::std::rc::Rc::new(move |
+            __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+            __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+        | -> ::rs::runtime::template::Mounted {
+            let __rs_taken = __rs_ctx.holes.if_conds[0usize]();
+            let __rs_cells = __rs_ctx.cells.clone();
+            let __rs_m = if __rs_taken {
+                __rs_ctx
+                    .mount_fragment(
+                        &[
+                            ::rs::runtime::template::TemplateNode::Text(::rs::runtime::template::TextTpl {
+                                hole: None,
+                                literal: "on",
+                            }),
+                        ],
+                        __rs_parent,
+                    )
+            } else {
+                __rs_ctx
+                    .mount_fragment(
+                        &[
+                            ::rs::runtime::template::TemplateNode::Text(::rs::runtime::template::TextTpl {
+                                hole: None,
+                                literal: "off",
+                            }),
+                        ],
+                        __rs_parent,
+                    )
+            };
+            ::rs::runtime::template::aggregate(__rs_m, __rs_cells)
+        });
+        __rs_holes
+            .fors
+            .push(
+                ::std::rc::Rc::new(|
+                    _ctx: &mut ::rs::runtime::template::MountCtx,
+                    _p: ::std::option::Option<::rs::runtime::node::NodeId>,
+                | -> ::rs::runtime::template::Mounted {
+                    {
+                        ::core::panicking::panic_fmt(
+                            format_args!(
+                                "RuSS component!: internal hole placeholder reached",
+                            ),
+                        );
+                    }
+                }),
+            );
+        __rs_holes.fors[0usize] = ::std::rc::Rc::new(move |
+            __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+            __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+        | -> ::rs::runtime::template::Mounted {
+            let __rs_saved_holes = __rs_ctx.holes.clone();
+            let __rs_out = {
+                __rs_ctx
+                    .mount_for_keyed(
+                        {
+                            let items = items;
+                            move || -> ::std::vec::Vec<_> { items.get() }
+                        },
+                        {
+                            move |__rs_item_ref| {
+                                let it = ::std::clone::Clone::clone(__rs_item_ref);
+                                it.0
+                            }
+                        },
+                        move |
+                            __rs_rctx: &mut ::rs::runtime::template::MountCtx,
+                            __rs_item|
+                        {
+                            let it = ::std::clone::Clone::clone(__rs_item);
+                            let mut __rs_row_holes = ::rs::runtime::template::HoleSet::default();
+                            {
+                                let it = it.clone();
+                                __rs_row_holes
+                                    .texts
+                                    .push(::std::rc::Rc::new(move || (it.1).to_string()));
+                            }
+                            let __rs_saved2 = __rs_rctx.holes.clone();
+                            __rs_rctx.holes = ::std::rc::Rc::new(__rs_row_holes);
+                            let __rs_m2 = __rs_rctx
+                                .mount_fragment(
+                                    &[
+                                        ::rs::runtime::template::TemplateNode::Text(::rs::runtime::template::TextTpl {
+                                            hole: ::std::option::Option::Some(0usize),
+                                            literal: "",
+                                        }),
+                                    ],
+                                    __rs_parent,
+                                );
+                            __rs_rctx.holes = __rs_saved2;
+                            ::rs::runtime::template::aggregate(
+                                __rs_m2,
+                                __rs_rctx.cells.clone(),
+                            )
+                        },
+                    )
+            };
+            __rs_ctx.holes = __rs_saved_holes;
+            __rs_out
+        });
+        __rs_ctx.holes = ::std::rc::Rc::new(__rs_holes);
+        let __rs_m = __rs_ctx.mount(__rs_tpl, __rs_parent);
+        __rs_ctx.holes = __rs_saved_holes;
+        __rs_ctx.children = __rs_saved_children;
+        __rs_m
+    }
+    pub fn mount(
+        __rs_ctx: &mut ::rs::runtime::template::MountCtx,
+        __rs_parent: ::std::option::Option<::rs::runtime::node::NodeId>,
+    ) -> ::rs::runtime::template::Mounted {
+        Self::__rs_mount_component(
+            __rs_ctx,
+            __rs_parent,
+            (),
+            ::std::option::Option::None,
+        )
+    }
+}
+fn main() {}

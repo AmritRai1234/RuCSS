@@ -35,6 +35,7 @@ use rs::prelude::*;
 use rs::style::parse_stylesheet;
 
 component! {
+    Counter
     state count = 0;
     view {
         box.card {

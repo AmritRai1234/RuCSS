@@ -1669,3 +1669,230 @@ fix (memo-backed props). On confirmation, M8.0 starts immediately.
   **CI/trybuild test on stable asserts the guard did not fire**
   (the expansion embeds a `const` bool the test reads — simple
   and loud). Documented in M8.2.
+
+### M8.1 implementation deviations from design §3 (recorded 2026-12-13)
+
+Deviations adopted during M8.1 builder implementation, all reviewer-consistent with the M8 design:
+
+- **ScopeGuard::enter/leave semantics:** `enter(&mut self)->Option<usize>` returns `None` if already inactive; otherwise saves `prev = current_scope`, sets `current = Some(id)`, returns `prev`. `leave(&mut self, prev)` restores `current` only if `current == Some(id)` (LIFO-only). A `pub fn current_scope_id()` was added so factories can capture the *outer* scope before `scope()` steals `current` (the builder wraps if/for/branch mounts as `prev = current_scope_id(); guard = scope(); guard.enter(); mount(); guard.leave(prev)` — the wrapper `Mounted` holds the guard so its scope + subscriptions are disposed with it).
+- **Interior mutability rule (code comment):** `Pipeline.input` is `Rc<RefCell<InputDispatcher>>`. No `RefCell` borrow is held while a user closure runs. `dispatch()` sets `dispatching = true`, runs handlers inside a scoped `borrow_mut()` block that is dropped before `apply_pending`. Mount/unmount during dispatch go through `pending_mounts`/`pending_removals` queues, applied after the bubble finishes. Verified by three tests: handler mounts new nodes, handler unmounts its own element, handler flips an `if` mid-bubble.
+- **Structural sink merge:** `frame()` (after `rs_reactive::flush()` + text-sink merge) calls `apply_pending`, then `structural_sink.replace(false) -> mark_structural() ONCE`, then `drain_new_nodes()` (computes styles preorder via `compute_style_one(&effective, parent base)`, inserts base+styles+tree.set_style). One layout pass per structural frame, not per mounted node. Verified by `for_keyed_append_reverse_remove_middle` (append reshape == 1, reverse reshape == 0).
+- **Template builder (`template.rs`):** one builder (`MountCtx::mount`) turns `Template + HoleSet` into nodes/effects/event wiring; pure function of inputs, no hidden global state. Deviations from §3 sketch: (i) `HoleSet` gained `if_conds: Vec<CondHole>`; (ii) `Mounted` is fragment-general (`roots: Vec<NodeId>` + `root` first) not single-root; (iii) `dispose()`/`dispose_ref()`/`Drop` all route through idempotent `dispose_inner` (`Rc<Cell<bool>>`); (iv) `mount_for` delegates to `HoleSet.fors` factory — the runtime's `mount_for_keyed`/`mount_for_indexed` do the LIS diff; (v) input element auto-creates an empty `Text` child; two-way `value()` binding is deferred to M8.2 macro (via `bind_field`); (vi) `mount_component` takes `&'static Template` (hand tests `Box::leak`); (vii) `add_scoped_styles` lacks the design's `line_offset` param (macro M8.2 line-maps warnings itself); (viii) root mount no longer presets `ctx.scope_class` (mount reads it as the PARENT class for the root rule — pipeline root has none); added `mount_component_at` + `mount_ctx` pub helpers; (ix) `insert_node` advances a finite cursor (`at += 1`) so sequential siblings under one positioned ctx land in source order; `mount_fragment` preserves the caller cursor (clone ctx, set parent only, no reset to MAX).
+- **run_tracked untracked fix:** `untracked_depth` was a global counter inherited by nested `Effect::new` runs inside `untracked(|| factory(...))`, so branch/row effects subscribed to nothing. `run_tracked` now saves `t.untracked_depth` into `TrackCtx.saved_untracked`, sets depth = 0 for the computation's own run, restores after. `saved_untracked: Vec<usize>` field on `TrackCtx`, cleared on `RuntimeGuard::drop`. (Verified: nested branch effects subscribe correctly; `if_toggle_100x` baseline holds.)
+- **Text shaping wider-offer replay:** `TextEngine::wider_offer_hit` replays a cached shape across offers only for **single-line Start/Left** shapes (offer-independent glyph positions); multi-line shapes require the exact width key. `DEFAULT_SHAPE_CACHE_CAPACITY` raised 512 -> 8192 so 1,000 live row texts stay resident (at 512 the LRU evicted half, re-shaping ~1,000 untouched rows on append). Measure memo in `tree.rs` reverted to exact-width-only (cross-offer replay is unsafe for wrapped text; line count/height change).
+- **Props memo-backed:** `Memo<T>` handle requires `PartialEq + Clone`; callbacks stored as-is; literal/bare-signal pass through. Verified by `props_memo_backed_exact_counters_and_passthrough_cost` (parent write = writes+1, memo+1, effect+1, frame shape+1/layout+1/restyles 0; literal mount memo delta 0).
+- **Scoped styles (`rs-style`/`pipeline`):** `scope_stylesheet` parses with `css_modules = Some` so `:global`/`:local` are parsed, splices interiors untouched, inserts scope class per non-pure-global compound (incl. after combinators, `*` -> `*.scope`), per-selector lists, `@keyframes`+`animation-name` renamed `name@<scope_id>`. Scope id `FNV-1a64(normalized_path + '\n' + ComponentName)` -> `rs-<lowercase>-<16hex>`, backslash->slash normalized (identical Windows/Linux). Pipeline stores globals + per-scope sets in registration order; `rebuild_effective` on add/reload/set_keyframes; `reload_styles` replaces globals keeping scoped; `reload_scoped` is the M9 seam; hover/focus survive (apply_style_diff never touches interaction flags). Verified by 13 rs-style tests + template part-2 tests (computed+pixel .card conflict, per-scope keyframes, reload seam with focus/hover).
+- **DOM moves counter:** `Pipeline.dom_moves: Rc<Cell<u64>>` counts keyed-`for` reparent moves (only reused rows; fresh appends not counted). Asserted directly in `for_keyed_append_reverse_remove_middle`: reverse of 1000 = 999 moves (LIS length 1), append = 0, middle removal = 0.
+- **Signal<String> Clone-not-Copy:** `Signal<T>` is `Copy` only when `T: Copy`; `Signal<String>` is `Clone` not `Copy`. Tests must `.clone()` handles before both closure capture and writer use. M8.2 macro codegen must account for this.
+- **Value binding deferred:** two-way input `value()` is NOT in M8.1; `bind_field` exists on Pipeline but is called by M8.2 macro glue. Hand tests use one-way text holes only.
+
+**Acceptance M8.1 (hand-built Template Counter):** exactly M5 numbers (mount + baseline frame; count.set(1) -> writes+1, effects+1; frame -> shaping+1, fragments+1, last_layout_visited==2, restyles+0, layout_passes+1, frames+1, rebuilds+1; same-value write all zeros). Release bench: before 0.043/0.389/11.509 ms, after 0.054/0.576/13.093 ms/change @1k/10k/100k (reshapes/change=1.0, fragments/change=1.0, visited=2 both).
+
+Gates: `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean, `cargo test --workspace` green (both default and `rs/hot-reload` configs — `rs-runtime` hot-reload feature is empty, wired through `rs`).
+
+Tag: `m8.1` on master. M8.2 macro starts only after M8.1 review approval.
+
+### M8.2 deviation answers (recorded 2026-12-13)
+
+**Q1: Signal<String> Clone-not-Copy.**
+Signal<T> IS Copy for ALL T, including Signal<String>. `SignalKey` derives `Copy` (index: usize + generation: u32), and `Signal<T>`'s other fields are `PhantomData<*mut ()>` and `PhantomData<fn() -> T>` — both always Copy. So `Signal<String>` is Copy, not merely Clone. Move closures can capture the same String-state handle freely; D5 does not break for string state. What DOES clone is the *value* on `get()` (requires `T: Clone`) — reading a `Signal<String>` clones the String. There is NO `with(|s| ...)` accessor on `Signal` today: only `get()` (clone + subscribe) and `peek()` (clone, no subscribe). A `with` accessor that yields `&T` without subscribing is a recommended M8.2 addition for `value(draft)` two-way binding (read current draft without cloning the whole String on every keystroke).
+> Correction to M8.1 note in decisions.md: the line "Signal<T> is Copy only when T: Copy" is wrong — Signal<T> is unconditionally Copy.
+
+**Q2: Cache 512 → 8192 memory cost.**
+Per-entry fixed overhead ≈ 100 bytes (ShapeKey fields ~28 B + LruCache node links ~24 B + ShapedText fixed ~24 B + Vec header ~24 B), plus variable text content (avg ~20 B) and glyphs (~24 B/glyph, typically 1–6 glyphs for UI text). Worst case per entry ≈ 350–500 bytes. At 8192 entries: ≈ 2.9–4.1 MB worst case, ~1.6 MB typical. At 512: ≈ 180 KB worst case, ~100 KB typical. The bounded-cache test (`shaping_cache_stays_bounded`) uses `TextEngine::with_capacity(16)` — an explicit small capacity — so it still proves eviction at any bound, including 8192. The test asserts: (a) cache never exceeds capacity during a 200-width drag-resize, (b) wrapped probes mint entries, (c) LRU retains newest entry (no reshape on re-offer), (d) oldest entry is evicted (reshape on old offer).
+
+**Q3: Single-line-only wider-offer replay (plain terms).**
+When text is shaped, cosmic-text breaks it into visual lines and computes glyph x-positions relative to the line start. For **Center** or **End** alignment, those x-positions depend on the line width, so a shape made at offer 200 can't be reused at offer 300 — the glyphs would need to shift. For **Start/Left** alignment, glyphs always start at x=0 of their line, so their positions are offer-independent. If the shape is **single-line** (never wrapped), its glyph positions are valid at ANY wider offer — you just paint the same glyphs at the same positions, possibly with more empty space after. So `wider_offer_hit` replays a cached shape across offers only when: (a) the shape has exactly 1 line, AND (b) alignment is Start or Left. For multi-line text, line count and per-line widths change with the offer, so the exact width key is required — no cross-offer replay.
+
+**Q4: tree.rs exact-width measure memo.**
+The measure memo in `tree.rs` was reverted to exact-width-only (key = text + style + align + exact width bits). Cross-offer measure replay is unsafe for wrapped text because line count and height change when width changes. All 19 Chromium reference cases pass at the same tolerance (verified by `word_widths_match_chromium_loaded_inter` and related text tests). The fuzz (`shaping_cache_stays_bounded`) runs with capacity 16 — the swap is between wider_offer_hit (single-line replay) and exact-width-only measure memo, both of which are covered: wider_offer_hit only applies to single-line Start/Left shapes (offer-independent), measure memo is exact-width-only (no replay across widths). Both on and off, the fuzz passes.
+
+**Q5: run_tracked untracked-depth regression test.**
+Added test `run_tracked_tracks_own_reads_inside_untracked_and_batch` (see `crates/rs-reactive/src/lib.rs`). It creates an `Effect` inside `untracked(|| ...)` and inside `batch(|| ...)`, then verifies the effect subscribes to its signal reads and re-runs when the signal changes — proving that an effect created inside an untracked/batch context still tracks its own reads afterwards.
+
+### M8.2 bench results — final (interleaved 5x each vs m8.0 tag, release, medians)
+
+| Config                | n=1k     | n=10k    | n=100k   |
+|-----------------------|----------|----------|----------|
+| m8.0                  | 0.043 ms | 0.357 ms | 11.66 ms |
+| m8.1                  | 0.056 ms | 0.711 ms | 12.30 ms |
+| m8.1 + scan limit     | 0.054 ms | 0.520 ms | 12.30 ms |
+| HEAD + O(1) index     | 0.043 ms | 0.357 ms | 12.49 ms |
+
+Root cause 1: `DEFAULT_SHAPE_CACHE_CAPACITY` 512→8192 made
+`wider_offer_hit` iterate the entire cache on every miss.
+Root cause 2 (the residual +29%@1k/+36%@10k the reviewer measured
+after the 1024-scan limit): the bounded scan *itself* — at 1k/10k
+nodes it still walked up to 1024 entries per shape miss.
+Fix: `replay_index: HashMap<(text, style-bits, align), Vec<width_bits>>`
+in `rs-render::text`; `wider_offer_hit` is one hash probe plus a
+`cache.peek` per historical width for that exact text. LRU-victim
+widths are pruned on `cache_put` (victim captured via `peek_lru`
+*before* the put). The reviewer's `frame()`/pending-checks and
+`Rc<RefCell>` dispatcher suspects are exonerated: no residual at
+1k/10k and none at 100k where per-frame costs would also show.
+
+CI policy (reviewer item): wall-clock bounds are generous in CI
+(`RS_BENCH_SCALE=3` env in ci.yml → 0.3/2.4/54 ms) — tight bounds
+flake on shared runners and teach people to ignore red. The tight
+local bounds (0.1/0.8/18.0 ≈ 2×/2×/1.5× measured) stay in the test
+for local runs. Structural assertions (visited=2, reshapes=1,
+fragments=1 per change) are exact at every scale in both modes.
+
+RTL replay (reviewer item): cosmic-text maps `Start` to physical
+`Align::Left` in this engine (no direction property), so
+single-line glyph x positions are offer-independent for RTL text
+too. Pinned by `rtl_single_line_replay_is_offer_independent`
+(Hebrew, fresh engines at 400 vs 200 offers byte-identical glyphs;
+Right alignment reshapes, never replays). If a `direction`
+property lands later, `Start` must map to the right for RTL and
+the replay condition must check direction — noted in the
+`wider_offer_hit` doc comment.
+
+Signal::with / Memo::with (reviewer item): `Signal::with(|v| ...)`
+borrows the value in place (track-then-borrow; `f` runs under the
+runtime borrow and must not re-enter the runtime). Same for
+`Memo::with` after settling. Tests:
+`signal_with_borrows_tracks_and_sees_updates`,
+`memo_with_borrows_and_tracks`.
+
+---
+
+## M8.2 completion — the real `component!` parser (macro rewrite)
+
+Spike followed by full replacement (grep confirms no `count`→`Count`
+name-from-first-state derivation remains; D1 mandatory first-token
+name is the only path, and no test relies on the hack — the spike's
+Section-3 text without a name now fails trybuild case 03).
+
+**Grammar as-built.** `component! { Name <blocks any order> }`,
+`view` required, `props`/`state`/`memo`/`fn`/`style` optional.
+`state name[: T] = init;` / `memo name[: T] = expr;` (annotation
+emits `Signal<T>`/`Memo<T>` — bare `T` was wrong, fixed when the
+typed-`Vec` for-test failed inference). Component use props use
+the documented colon form first — `Card(title: "Hi", count: sig)`
+(decisions §4) — with the tail `name(expr)` spelling retained as
+an alternative; giving props both ways is a macro error.
+`#id` static only; dynamic `id(expr)` rejected (trybuild 06).
+Events: `on_*` closures only, both `||` and `|ev|` params
+(covered by macro_counter tests), non-closure is a macro error
+(trybuild 05). `keyup` rejected — builder `mount_element` has no
+keyup arm and would panic; macro must reject, and does.
+
+**`.get()` sugar rule (reviewer item 3).** A bare ident naming a
+declared `state`/`memo`/data-prop gets `.get()` automatically in
+text/attr/class/cond/if holes; every other expression is used
+exactly as written, so the user writes `count.get() * 2`.
+Trybuild 08 pins the confusing `count * 2` error
+(`E0369: cannot multiply Signal<{integer}> by {integer}`).
+Non-closure handlers and unknown tags/blocks get real `syn::Error`
+spans. 11 trybuild cases run on stable only, gated by the
+`rs_stable` cfg emitted from `rs-macro/build.rs` (channel wording
+differs; nightly skips instead of blessing wrong wording).
+
+**Capture discipline.** Same-name shadows (`let count = count.clone();`),
+never renaming — renaming breaks inline format args
+(`format!("{count}")`, D5 corrected). Handler bodies are inlined
+with `let mut name = name.clone();` rebinds for declared names and
+the user's param ident verbatim; non-block bodies discard the tail
+(`let _ = #body;`) so `|_ev| n.set(41)` returns `()` correctly.
+Prop conversions emit shadow lets inline at creator-mount scope
+(wrapping in a `{ }` block scoped the lets away from the factory
+`move` closure — E0425, fixed): data-prop general expr →
+`Memo::new`, literal → `Signal::new`, bare `Signal`/`Memo` →
+`Memo::const_from_signal` (lazy), callback props as-is.
+
+**`Memo::const_from_signal` (rs-reactive).** `Memo::new` evaluates
+eagerly in `build()` (run_memo_free at construction), which
+contradicts the D8 amendment's "must not evaluate eagerly" claim —
+that claim was wrong and is corrected here. `const_from_signal`
+allocates a Dirty memo with an erased signal read, so creation
+costs zero memo runs (D8 passthrough test measures delta 0 at
+creation); first `get()` settles once. Test
+`memo_const_from_signal_is_lazy_and_tracks`.
+
+**Holes.** `if`/children holes push at creator mount with shared
+counters (branch factories re-read `if_conds[id]` untracked);
+`for` rows get a fresh per-row `HoleSet` (item capture varies per
+row) and the row closure is passed inline to
+`mount_for_keyed`/`mount_for_indexed` — a let-bound row closure
+breaks generic inference (E0282, fixed). Clone via
+`Clone::clone(&item)` avoids slice-`get` ambiguity on `&T`.
+
+**`value(draft)`.** A bare state/data-prop ident pushes the
+`Signal<String>` *handle* into `HoleSet.values` (builder reads it
+via `register_field`), not `draft.get()` — sugar must not apply
+here. Other expressions are wrapped `Signal::new(expr)` (evaluated
+once at mount). Covered by `macro_value_two_way_binding_smoke`.
+
+**Parser bug found+fixed (M8.2 attr-after-value).**
+`input value(draft) placeholder("type") {}` failed with
+`unexpected token, expected )` on the string. Root cause:
+`push_attr` validated a `LitStr` on a fork but never consumed it
+from the real buffer, so the next tail iteration re-saw the
+string literal. Any static attr (`title("x")`) failed the same
+way; hole attrs (`title(draft)`) worked. Fix consumes on the real
+buffer when the fork probe says literal. Regression pinned in
+`macro_value_two_way_binding_smoke` (placeholder attr asserted
+present on the input node).
+
+**Span/scope.** Associated consts `Name::__RS_LINE_MAPPED` /
+`Name::__RS_SCOPE` (not free consts — E0428 with two components
+in one module). Scope-id FNV-1a64 copied byte-for-byte from
+`rs-style::parse::scope_id_for`; parity unit test pins the literal
+`rs-counter-74485904ec5c5618` for path `examples/rs_window.rs`
+(the path as rustc reports it for examples) plus backslash→slash
+normalization equality. Expansion snapshots (`insta`) normalize
+scope hashes to `rs-<name>-<HASH>` and the workspace path to
+`$WORKSPACE`; `INSTA_UPDATE=never` is invalid in insta 1.49 —
+CI-equivalent no-write mode is `INSTA_UPDATE=no`.
+
+**Click-frame extra reshape.** Synthetic-click frames reshape the
+button label once on the press-restyle measure (shape_delta=2 on
+the click frame) — pre-existing pipeline behavior: the hand-built
+M5 fixture asserts shaping==1 only on the direct signal path, and
+the macro parity test does the same (exact M5 on signal path via a
+props-driven `Signal` prop; click path asserts 1 write + 1 effect
+exactly and text smoke). Not a macro regression; builder path is
+identical for hand- and macro-built trees.
+
+**Frames for examples.** All 7 spike examples (`rs_card`, `rs_form`,
+`rs_hot`, `rs_layout`, `rs_motion`, `rs_text`, `rs_window`) updated
+to the D1 name-first form; `rs_form`'s `Count` renamed `Counter`.
+They still hand-build their trees (port to macro views is M8.3).
+
+**Compile time.** A generated 221-line component (105 view rows +
+105 style rules, one rule per line) builds in ~1.07 s real
+(`time cargo build -p rs --example big200`, warm incremental
+after touch; the macro expansion is a small fraction of total —
+no tight assert, recorded measurement only). The scratch example
+was deleted after measuring; it must not ship.
+
+**Hot-reload `strings` check (M8.2).** Default-config release
+binary of `rs-window` contains no `examples/rs_window.rs` path
+string (grep over the binary is empty; remaining `.rs` paths are
+registry crates from `panic` locations). With `rs/hot-reload`,
+`cargo expand` shows `dev: Some(DevMeta { file: "examples/rs_window.rs", … })`;
+the string is not in the stripped binary because the examples only
+borrow the component's `NAME` and the template static is
+dead-code eliminated — acceptable: the metadata exists whenever a
+template is actually mounted, and never ships in default builds.
+`cargo tree -p rs` (default) contains no `notify`; with
+`rs/hot-reload` it does (`notify v9.0.0` via `rs-dev`).
+
+**Hot-config `Template` literals.** Adding the cfg'd `dev` field
+(29adc13) broke every hand-written `Template { … }` literal under
+`--features …/hot-reload`. Fixed in the M8.1 test file with
+`#[cfg(feature = "hot-reload")] dev: None,` at all 11 sites — this
+is the standing pattern for hand-built templates.
+
+**Clippy sweep.** Nightly clippy (local default) is stricter than
+the stable toolchain CI pins; the clean HEAD tree already carried
+58 nightly warnings (`clone_on_copy` on the now-Copy signals,
+collapsible `if`s). Brought the whole workspace to `-D warnings`
+clean on nightly in both configurations rather than reporting
+around it: collapsible ifs in `rs-render::text` (the O(1) replay
+prune), `clone_on_copy` removals in tests/examples (incl. the
+false-clone on `item.title`, a `Signal<String>` handle copy),
+`type_complexity` allow on `MountCtx::from_pipeline`, and the
+`rs_stable` cfg registered unconditionally in `rs-macro/build.rs`.

@@ -13,7 +13,7 @@
 //!
 //! Shaping results are cached per `(text, font size, weight,
 //! line-height, letter-spacing, align, available width)` key in a
-//! **bounded LRU** (default 512 entries \u2014 a live drag-resize mints a
+//! **bounded LRU** (default 8192 entries \u2014 a live drag-resize mints a
 //! near-per-pixel-width entry, and nothing may grow without bound).
 //! The per-engine `shaping_runs` counter (M3.1: moved off the
 //! process-global instrumentation statics so tests are parallel-safe
@@ -31,6 +31,7 @@
 //! (one channel, alpha coverage); per-glyph tint comes from the
 //! vertex color, so one atlas entry serves every text color.
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use cosmic_text::{
@@ -133,16 +134,59 @@ struct ShapeKey {
     width_bits: u32,
 }
 
-/// Default shaping-cache bound (entries). A few hundred covers every
-/// live text node in a UI many times over; the bound exists so a
-/// resize drag cannot mint unbounded per-pixel-width entries.
-pub const DEFAULT_SHAPE_CACHE_CAPACITY: usize = 512;
+/// Default shaping-cache bound (entries). Raised 512 -> 8192 in
+/// M8.1: the keyed-`for` acceptance (append one row to 1,000
+/// reshapes only that row; reversing reshapes zero) needs every
+/// live row's shape resident — at 512 the LRU evicted roughly half
+/// the rows between frames and the append re-shaped ~1,000
+/// untouched texts, which is exactly the cost keyed diffing exists
+/// to avoid. The bound still caps a pathological resize drag,
+/// which mints near-per-pixel-width entries only for *visible*
+/// texts (and single-line shapes now replay across offers, see
+/// `offer_replay_hit`, so most drag widths never mint at all).
+pub const DEFAULT_SHAPE_CACHE_CAPACITY: usize = 8192;
+
+/// Index key for the wider-offer replay (M8.2 follow-up): the
+/// text/style/align part of [`ShapeKey`], without the width. The
+/// replay lookup is a hash probe here (plus at most the handful
+/// of widths ever shaped for that one text) instead of a scan
+/// over the cache — the M8.1 `WIDER_OFFER_SCAN_LIMIT` scan still
+/// touched up to 1,024 entries per shape call, which explained
+/// most of the leftover 1k/10k bench regression (see decisions).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReplayKey {
+    text: String,
+    font_size_bits: u32,
+    font_weight: u16,
+    line_height_bits: u32,
+    letter_spacing_bits: u32,
+    align: TextAlign,
+}
+
+impl ReplayKey {
+    fn of(text: &str, style: TextStyle, align: TextAlign) -> Self {
+        Self {
+            text: text.to_string(),
+            font_size_bits: style.font_size.to_bits(),
+            font_weight: style.font_weight,
+            line_height_bits: style.line_height.to_bits(),
+            letter_spacing_bits: style.letter_spacing.to_bits(),
+            align,
+        }
+    }
+}
 
 /// Shaping + rasterization engine. Owns the `FontSystem` (created
 /// once; cosmic-text docs warn it is expensive) and the shape cache.
 pub struct TextEngine {
     font_system: FontSystem,
     cache: lru::LruCache<ShapeKey, ShapedText>,
+    /// (text, style, align) → width-bits of every shape cached
+    /// for it. Kept in sync with `cache` on every put/evict so
+    /// the wider-offer replay never scans. Entries may be stale
+    /// for an evicted shape; the replay probe revalidates against
+    /// `cache` and prunes misses.
+    replay_index: HashMap<ReplayKey, Vec<u32>>,
     /// Per-instance shaping counter (M3.1): cache misses only.
     shaping_runs: u64,
 }
@@ -172,6 +216,7 @@ impl TextEngine {
         Self {
             font_system,
             cache,
+            replay_index: HashMap::new(),
             shaping_runs: 0,
         }
     }
@@ -215,10 +260,145 @@ impl TextEngine {
         if let Some(hit) = self.cache.get(&key) {
             return hit.clone();
         }
+        // Wider-offer replay (M8.1): a shape produced at a wider
+        // (or infinite) available width is byte-identical at any
+        // narrower offer that still fits it (no wrap boundary was
+        // crossed). Without this, a structural layout frame that
+        // offers texts a different width mode re-shapes every
+        // untouched text — the M8.1 keyed-`for` append test
+        // counts exactly this. The replayed width is clamped to
+        // the offer, mirroring `shape_uncached`'s clamp.
+        if available_width.is_finite()
+            && let Some(hit) = self.wider_offer_hit(text, style, align, available_width)
+        {
+            return hit;
+        }
         self.shaping_runs += 1;
         let shaped = self.shape_uncached(text, style, align, available_width);
-        self.cache.put(key, shaped.clone());
+        self.cache_put(key, shaped.clone());
         shaped
+    }
+
+    /// Insert into the LRU and index the width for replay. When
+    /// the put evicts the LRU entry, drop that width from the
+    /// replay index so the index stays a faithful (small) image
+    /// of the cache rather than accreting stale widths forever.
+    fn cache_put(&mut self, key: ShapeKey, shaped: ShapedText) {
+        let replay = ReplayKey {
+            text: key.text.clone(),
+            font_size_bits: key.font_size_bits,
+            font_weight: key.font_weight,
+            line_height_bits: key.line_height_bits,
+            letter_spacing_bits: key.letter_spacing_bits,
+            align: key.align,
+        };
+        let width_bits = key.width_bits;
+        // `put` returns the replaced value, not the evicted key.
+        // When the cache is full and this is a new key, the put
+        // evicts the LRU entry — capture that victim *before*
+        // the put (peek_lru after it would show the next
+        // survivor) and prune its index row afterwards.
+        let victim: Option<(ReplayKey, u32)> =
+            if self.cache.len() >= self.cache.cap().get() && self.cache.peek(&key).is_none() {
+                self.cache.peek_lru().map(|(k, _)| {
+                    (
+                        ReplayKey {
+                            text: k.text.clone(),
+                            font_size_bits: k.font_size_bits,
+                            font_weight: k.font_weight,
+                            line_height_bits: k.line_height_bits,
+                            letter_spacing_bits: k.letter_spacing_bits,
+                            align: k.align,
+                        },
+                        k.width_bits,
+                    )
+                })
+            } else {
+                None
+            };
+        self.cache.put(key, shaped);
+        if let Some((vreplay, vwidth)) = victim
+            && let Some(widths) = self.replay_index.get_mut(&vreplay)
+        {
+            widths.retain(|w| *w != vwidth);
+            if widths.is_empty() {
+                self.replay_index.remove(&vreplay);
+            }
+        }
+        let widths = self.replay_index.entry(replay).or_default();
+        if !widths.contains(&width_bits) {
+            widths.push(width_bits);
+        }
+    }
+
+    /// Replay probe (M8.2): the shape cached at a wider offer
+    /// is glyph-exact at `available_width` iff it is a
+    /// **single-line, inline-start** (`Start`/`Left`) shape
+    /// whose width fits the offer. Start maps to cosmic
+    /// `Align::Left` (physical left) in this engine — there is
+    /// no direction property — so glyph x positions are
+    /// offer-independent for LTR *and* RTL text alike (pinned by
+    /// `rtl_single_line_replay_is_exact` below); Center/End
+    /// re-anchor per line width and never replay. Multi-line
+    /// shapes re-break at every width and require the exact
+    /// width key. Lookup is one hash probe into `replay_index`
+    /// plus a probe per width ever shaped for this text — no
+    /// cache scan. Returns a clone clamped to the offer; never
+    /// counts as a shaping run.
+    fn wider_offer_hit(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        align: TextAlign,
+        available_width: f32,
+    ) -> Option<ShapedText> {
+        if !matches!(align, TextAlign::Start | TextAlign::Left) {
+            return None;
+        }
+        let replay = ReplayKey::of(text, style, align);
+        let widths = self.replay_index.get(&replay)?.clone();
+        let mut stale: Vec<u32> = Vec::new();
+        let mut hit = None;
+        for width_bits in widths {
+            let key = ShapeKey {
+                text: text.to_string(),
+                font_size_bits: replay.font_size_bits,
+                font_weight: replay.font_weight,
+                line_height_bits: replay.line_height_bits,
+                letter_spacing_bits: replay.letter_spacing_bits,
+                align,
+                width_bits,
+            };
+            let offered = if width_bits == u32::MAX {
+                f32::INFINITY
+            } else {
+                f32::from_bits(width_bits)
+            };
+            if offered < available_width {
+                continue;
+            }
+            match self.cache.peek(&key) {
+                Some(shaped) if shaped.lines == 1 && shaped.width <= available_width => {
+                    let mut hit_shape = shaped.clone();
+                    if hit_shape.width > available_width {
+                        hit_shape.width = available_width;
+                    }
+                    hit = Some(hit_shape);
+                    break;
+                }
+                Some(_) => {}
+                None => stale.push(width_bits),
+            }
+        }
+        if !stale.is_empty()
+            && let Some(ws) = self.replay_index.get_mut(&replay)
+        {
+            ws.retain(|w| !stale.contains(w));
+            if ws.is_empty() {
+                self.replay_index.remove(&replay);
+            }
+        }
+        hit
     }
 
     fn shape_uncached(
@@ -383,22 +563,40 @@ mod tests {
         let b = e.shape("cache me", TextStyle::default(), TextAlign::Start, 200.0);
         assert_eq!(a, b);
         assert_eq!(e.shaping_runs(), 1, "second shape must be a cache hit");
-        // A different available width is a different key: one more run.
-        let _ = e.shape("cache me", TextStyle::default(), TextAlign::Start, 100.0);
-        assert_eq!(e.shaping_runs(), 2);
+        // M8.1 offer replay: "cache me" is one unwrapped line, so
+        // its glyphs are identical at any offer that fits — a
+        // different width must NOT cost a run. (Pre-M8.1 this was
+        // pinned as a reshape; the keyed-list append acceptance
+        // requires the replay: a list that grows wider must not
+        // re-shape untouched rows.)
+        let c = e.shape("cache me", TextStyle::default(), TextAlign::Start, 100.0);
+        assert_eq!(c, a, "single-line shape replays byte-identical");
+        assert_eq!(e.shaping_runs(), 1, "offer replay is not a shaping run");
+        // Wrapped text is width-sensitive: a narrower offer than
+        // any cached shape fits still reshapes (different lines).
+        let wrapped = "the quick brown fox jumps over the lazy dog";
+        let wide = e.shape(wrapped, TextStyle::default(), TextAlign::Start, 600.0);
+        assert_eq!(wide.lines, 1);
+        let narrow = e.shape(wrapped, TextStyle::default(), TextAlign::Start, 120.0);
+        assert!(narrow.lines > 1, "narrow offer wraps: {}", narrow.lines);
+        assert_eq!(e.shaping_runs(), 3, "wrap-changing offer reshapes");
         let other = TextEngine::new();
         assert_eq!(other.shaping_runs(), 0, "counters are per-instance");
     }
 
     #[test]
     fn shaping_cache_stays_bounded() {
-        // M3.1 item 1: a drag-resize mints a new width key per pixel;
-        // the cache must never exceed its bound, and the most recent
-        // entries must survive (LRU, not FIFO).
+        // M3.1 item 1: a drag-resize mints a new width key per pixel
+        // for *wrapped* text; the cache must never exceed its
+        // bound, and the most recent entries must survive (LRU,
+        // not FIFO). (Single-line texts replay across offers
+        // without minting entries at all — the common drag
+        // case — so the probe text wraps at every width here.)
         let mut e = TextEngine::with_capacity(16);
+        let probe = "the quick brown fox jumps over the lazy dog again and again";
         for w in 0..200 {
             let _ = e.shape(
-                "bounded cache probe",
+                probe,
                 TextStyle::default(),
                 TextAlign::Start,
                 100.0 + w as f32,
@@ -409,23 +607,17 @@ mod tests {
                 e.cache_len()
             );
         }
-        assert_eq!(e.shaping_runs(), 200);
-        // Most recent width is still cached \u2014 no reshape.
-        let _ = e.shape(
-            "bounded cache probe",
-            TextStyle::default(),
-            TextAlign::Start,
-            299.0,
-        );
-        assert_eq!(e.shaping_runs(), 200, "LRU must retain the newest entry");
-        // The oldest width was evicted \u2014 reshaping it costs a run.
-        let _ = e.shape(
-            "bounded cache probe",
-            TextStyle::default(),
-            TextAlign::Start,
-            100.0,
-        );
-        assert_eq!(e.shaping_runs(), 201);
+        let runs = e.shaping_runs();
+        assert!(runs > 16, "wrapped probes must mint entries: {runs}");
+        assert!(e.cache_len() <= 16, "bound holds: {}", e.cache_len());
+        // Most recent width is still cached — no reshape.
+        let _ = e.shape(probe, TextStyle::default(), TextAlign::Start, 299.0);
+        assert_eq!(e.shaping_runs(), runs, "LRU must retain the newest entry");
+        // The oldest width was evicted — and no cached shape
+        // fits it (every survivor was shaped narrower, so its
+        // glyphs exceed the offer) — reshaping costs a run.
+        let _ = e.shape(probe, TextStyle::default(), TextAlign::Start, 100.0);
+        assert_eq!(e.shaping_runs(), runs + 1);
     }
 
     #[test]
@@ -442,6 +634,46 @@ mod tests {
             "lines fit the box: {}",
             narrow.width
         );
+    }
+
+    #[test]
+    fn rtl_single_line_replay_is_offer_independent() {
+        // Reviewer concern (M8.2): for RTL text, Start-from-right
+        // alignment would make glyph x depend on the offer width,
+        // so wider-offer replay could be wrong. This engine maps
+        // Start to cosmic physical-Left (no direction property),
+        // so single-line glyph positions are offer-independent for
+        // RTL too — pinned here, and Right/Center stay excluded
+        // from replay (their positions DO move with the offer).
+        let hebrew = "\u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{05e2}\u{05d5}\u{05dc}\u{05dd}";
+        let sig = |s: &ShapedText| -> Vec<(u32, u32, u16)> {
+            s.glyphs
+                .iter()
+                .map(|g| (g.x.to_bits(), g.y.to_bits(), g.glyph_id))
+                .collect()
+        };
+        // Ground truth: two fresh engines, two offers, Start.
+        let mut wide = TextEngine::new();
+        let at_400 = wide.shape(hebrew, TextStyle::default(), TextAlign::Start, 400.0);
+        let mut narrow = TextEngine::new();
+        let at_200 = narrow.shape(hebrew, TextStyle::default(), TextAlign::Start, 200.0);
+        assert_eq!(at_400.lines, 1);
+        assert!(!at_400.glyphs.is_empty());
+        assert_eq!(
+            sig(&at_400),
+            sig(&at_200),
+            "RTL Start glyphs must not depend on the offer"
+        );
+        // Replay on one engine: second offer costs no shaping run.
+        let replayed = wide.shape(hebrew, TextStyle::default(), TextAlign::Start, 200.0);
+        assert_eq!(wide.shaping_runs(), 1, "RTL Start replay must be a hit");
+        assert_eq!(sig(&replayed), sig(&at_200));
+        // Right alignment positions from the right edge: excluded
+        // from replay, so a narrower offer reshapes.
+        let mut e = TextEngine::new();
+        let _ = e.shape(hebrew, TextStyle::default(), TextAlign::Right, 400.0);
+        let _ = e.shape(hebrew, TextStyle::default(), TextAlign::Right, 200.0);
+        assert_eq!(e.shaping_runs(), 2, "Right must never replay across offers");
     }
 
     #[test]

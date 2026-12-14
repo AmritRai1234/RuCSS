@@ -90,10 +90,10 @@ fn build() -> Built {
     let clicks = Rc::new(RefCell::new(Vec::<String>::new()));
     let count = Rc::new(RefCell::new(0i32));
     let sig: Signal<String> = Signal::new("hi".to_string());
-    pipe.bind_field(field, sig.clone());
+    pipe.bind_field(field, sig);
 
     let c1 = clicks.clone();
-    pipe.input.on_click(btn, move |_ev| {
+    pipe.input.borrow_mut().on_click(btn, move |_ev| {
         c1.borrow_mut().push(format!("click:{}", btn.index));
     });
 
@@ -144,7 +144,7 @@ fn hover_button_exact_counters() {
         "color-only hover costs zero layout passes"
     );
     assert_eq!(fx.pipe.counters.frames_drawn() - base_frames, 1);
-    assert_eq!(fx.pipe.input.hover_target(), Some(fx.btn));
+    assert_eq!(fx.pipe.input.borrow().hover_target(), Some(fx.btn));
 
     // Move WITHIN the same button: zero frames, zero restyles.
     let c1 = fx.pipe.interaction_changed;
@@ -165,7 +165,7 @@ fn hover_button_exact_counters() {
     let (outcome, _) = fx.pipe.frame((800.0, 600.0));
     assert_eq!(outcome, FrameOutcome::Drew);
     assert_eq!(fx.pipe.interaction_changed - c2, 1);
-    assert_eq!(fx.pipe.input.hover_target(), None);
+    assert_eq!(fx.pipe.input.borrow().hover_target(), None);
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn descendant_hover_bounded() {
         (1..=2).contains(&changed),
         ".card:hover .title restyles only card/title, got {changed}"
     );
-    assert_eq!(fx.pipe.input.hover_target(), Some(fx.card));
+    assert_eq!(fx.pipe.input.borrow().hover_target(), Some(fx.card));
     let a = fx.pipe.arena_ref();
     assert!(a.get(fx.card).unwrap().interaction.hovered);
     assert!(!a.get(fx.title).unwrap().interaction.hovered);
@@ -250,7 +250,7 @@ fn disabled_button_receives_nothing() {
     let (mut fx, _sig, clicks, _count) = build();
     let got = Rc::new(RefCell::new(0));
     let g = got.clone();
-    fx.pipe.input.on_click(fx.btn2, move |_ev| {
+    fx.pipe.input.borrow_mut().on_click(fx.btn2, move |_ev| {
         *g.borrow_mut() += 1;
     });
     let (bx, by, bw, bh) = fx.pipe.rect_of(fx.btn2);
@@ -269,7 +269,7 @@ fn disabled_button_receives_nothing() {
     assert_eq!(*got.borrow(), 0, "disabled button: no click handler");
     assert_eq!(clicks.borrow().len(), 0);
     assert_ne!(
-        fx.pipe.input.hover_target(),
+        fx.pipe.input.borrow().hover_target(),
         Some(fx.btn2),
         "disabled subtree is not a hover target"
     );
@@ -284,7 +284,7 @@ fn focus_tab_order_and_focus_visible() {
         shift: false,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert_eq!(fx.pipe.input.focused(), Some(fx.btn));
+    assert_eq!(fx.pipe.input.borrow().focused(), Some(fx.btn));
     {
         let a = fx.pipe.arena_ref();
         let n = a.get(fx.btn).unwrap();
@@ -299,7 +299,7 @@ fn focus_tab_order_and_focus_visible() {
     });
     fx.pipe.frame((800.0, 600.0));
     assert_eq!(
-        fx.pipe.input.focused(),
+        fx.pipe.input.borrow().focused(),
         Some(fx.field),
         "disabled btn2 skipped"
     );
@@ -309,7 +309,7 @@ fn focus_tab_order_and_focus_visible() {
         shift: true,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert_eq!(fx.pipe.input.focused(), Some(fx.btn));
+    assert_eq!(fx.pipe.input.borrow().focused(), Some(fx.btn));
 
     // Mouse click focuses WITHOUT :focus-visible.
     let (bx, by, bw, bh) = fx.pipe.rect_of(fx.btn);
@@ -335,7 +335,11 @@ fn focus_tab_order_and_focus_visible() {
         button: MouseButton::Left,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert_eq!(fx.pipe.input.focused(), None, "clicking empty space blurs");
+    assert_eq!(
+        fx.pipe.input.borrow().focused(),
+        None,
+        "clicking empty space blurs"
+    );
 }
 
 #[test]
@@ -346,7 +350,7 @@ fn keyboard_button_activation() {
         shift: false,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert_eq!(fx.pipe.input.focused(), Some(fx.btn));
+    assert_eq!(fx.pipe.input.borrow().focused(), Some(fx.btn));
     for k in [Key::Enter, Key::Space] {
         fx.pipe.dispatch(InputEvent::KeyDown {
             key: k,
@@ -365,10 +369,12 @@ fn bubbling_and_stop_propagation() {
     let o1 = order.clone();
     fx.pipe
         .input
+        .borrow_mut()
         .on_click(fx.btn, move |_ev| o1.borrow_mut().push("btn".into()));
     let o2 = order.clone();
     fx.pipe
         .input
+        .borrow_mut()
         .on_click(root, move |_ev| o2.borrow_mut().push("root".into()));
     let (bx, by, bw, bh) = fx.pipe.rect_of(fx.btn);
     let (x, y) = (bx + bw / 2.0, by + bh / 2.0);
@@ -394,13 +400,14 @@ fn bubbling_and_stop_propagation() {
     let root2 = fx2.pipe.arena_ref().root().unwrap();
     let ran = Rc::new(RefCell::new(Vec::<String>::new()));
     let r1 = ran.clone();
-    fx2.pipe.input.on_click(fx2.btn, move |ev| {
+    fx2.pipe.input.borrow_mut().on_click(fx2.btn, move |ev| {
         ev.stop_propagation();
         r1.borrow_mut().push("btn-stop".into());
     });
     let r2 = ran.clone();
     fx2.pipe
         .input
+        .borrow_mut()
         .on_click(root2, move |_ev| r2.borrow_mut().push("root".into()));
     fx2.pipe.dispatch(InputEvent::PointerPress {
         x,
@@ -427,12 +434,13 @@ fn text_field_editing_graphemes() {
         button: MouseButton::Left,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert_eq!(fx.pipe.input.focused(), Some(fx.field));
+    assert_eq!(fx.pipe.input.borrow().focused(), Some(fx.field));
 
     let on_input = Rc::new(RefCell::new(0));
     let oi = on_input.clone();
     fx.pipe
         .input
+        .borrow_mut()
         .on_input(fx.field, move |_ev| *oi.borrow_mut() += 1);
 
     // Type "!" → "hi!", signal follows, on_input fires.
@@ -535,7 +543,7 @@ fn caret_blink_at_most_2fps_and_stops_blurred() {
         button: MouseButton::Left,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert!(fx.pipe.input.blink_active());
+    assert!(fx.pipe.input.borrow().blink_active());
 
     // 10 seconds of blink ticks at 500ms: 20 toggles max, each may
     // draw a frame — that's the "~2fps at most" budget. Nothing
@@ -570,7 +578,7 @@ fn caret_blink_at_most_2fps_and_stops_blurred() {
         button: MouseButton::Left,
     });
     fx.pipe.frame((800.0, 600.0));
-    assert!(!fx.pipe.input.blink_active());
+    assert!(!fx.pipe.input.borrow().blink_active());
     let f2 = fx.pipe.counters.frames_drawn();
     assert!(!fx.pipe.advance_clock(500));
     let (outcome, _) = fx.pipe.frame((800.0, 600.0));
@@ -670,11 +678,15 @@ fn hover_survives_reload_styles() {
         shift: false,
     });
     pipe.frame((800.0, 600.0));
-    assert_eq!(pipe.input.focused(), Some(btn));
+    assert_eq!(pipe.input.borrow().focused(), Some(btn));
     let (r3, _, _kf) = parse_stylesheet(css1, "a.css");
     pipe.reload_styles(r3);
     pipe.frame((800.0, 600.0));
-    assert_eq!(pipe.input.focused(), Some(btn), "focus survives reload");
+    assert_eq!(
+        pipe.input.borrow().focused(),
+        Some(btn),
+        "focus survives reload"
+    );
 }
 
 /// M6.1 smaller item 1 (lock-in): a `pointer-events: none` or
@@ -753,6 +765,7 @@ fn cursor_value_for_hovered_node() {
     // No hover yet -> Default.
     assert_eq!(
         pipe.input
+            .borrow()
             .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
         Cursor::Default
     );
@@ -766,6 +779,7 @@ fn cursor_value_for_hovered_node() {
     pipe.frame((800.0, 600.0));
     assert_eq!(
         pipe.input
+            .borrow()
             .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
         Cursor::Pointer
     );
@@ -779,6 +793,7 @@ fn cursor_value_for_hovered_node() {
     pipe.frame((800.0, 600.0));
     assert_eq!(
         pipe.input
+            .borrow()
             .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
         Cursor::Text
     );
@@ -802,7 +817,9 @@ fn cursor_value_for_hovered_node() {
         });
         p2.frame((800.0, 600.0));
         assert_eq!(
-            p2.input.cursor_for_hover(&p2.arena_ref(), p2.styles()),
+            p2.input
+                .borrow()
+                .cursor_for_hover(&p2.arena_ref(), p2.styles()),
             Cursor::NotAllowed
         );
     }
@@ -812,6 +829,7 @@ fn cursor_value_for_hovered_node() {
     pipe.frame((800.0, 600.0));
     assert_eq!(
         pipe.input
+            .borrow()
             .cursor_for_hover(&pipe.arena_ref(), pipe.styles()),
         Cursor::Default
     );

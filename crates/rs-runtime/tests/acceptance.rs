@@ -166,7 +166,7 @@ fn thousand_static_nodes_untouched() {
     let mut pipe = Pipeline::new(a, rules);
     let sig = rs_reactive::Signal::new("hello".to_string());
     // Signal<String> is not Copy (only Copy when T is); clone the cheap handle.
-    let _hole = pipe.bind_text(dynamic, sig.clone());
+    let _hole = pipe.bind_text(dynamic, sig);
 
     let (outcome, _) = pipe.frame((280.0, 4000.0));
     assert_eq!(outcome, FrameOutcome::Drew);
@@ -271,7 +271,7 @@ fn class_hole_toggle_exact_numbers() {
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let classes = rs_reactive::Signal::new(vec!["btn".to_string()]);
-    let _hole = pipe.bind_classes(btn, classes.clone());
+    let _hole = pipe.bind_classes(btn, classes);
 
     let (outcome, _) = pipe.frame((280.0, 400.0));
     assert_eq!(outcome, FrameOutcome::Drew);
@@ -352,7 +352,7 @@ fn scaling_structural_flat_1k() {
     assert!(w.is_empty(), "{w:?}");
     let mut pipe = Pipeline::new(a, rules);
     let sig = rs_reactive::Signal::new("hello".to_string());
-    let _hole = pipe.bind_text(dynamic, sig.clone());
+    let _hole = pipe.bind_text(dynamic, sig);
     let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
     assert_eq!(outcome, FrameOutcome::Drew, "initial frame");
     let shape0 = pipe.engine().shaping_runs();
@@ -406,15 +406,21 @@ fn scaling_structural_flat_1k() {
 /// above). The residual linear term is constructing the returned
 /// whole-scene Vec<DrawCmd> (O(cmds) by construction; ~100k
 /// pointer-sized copies at 100k nodes ≈ 7 ms) — streaming chunks
-/// to the GPU is M7 renderer work. Bounds are generous (≈3-4×
-/// measured) so CI catches a regression back toward the old
-/// numbers without flaking on a loaded runner.
+/// to the GPU is M7 renderer work. Bounds are tightened (≈1.5×
+/// measured on the fixed M8.2 build) so a real regression is caught
+/// without flaking on a loaded runner. Measured medians (fixed
+/// build): n=1k ≈0.054 ms, n=10k ≈0.52 ms, n=100k ≈12.3 ms.
 #[test]
 #[ignore = "release bench: cargo test --release -p rs-layout --test acceptance scaling_wallclock -- --ignored"]
 fn scaling_wallclock_1k_10k_100k() {
     let _guard = rs_reactive::install_runtime();
     rs_reactive::set_defer_flush(false);
-    for (n, bound_ms) in [(1_000usize, 1.0), (10_000, 2.0), (100_000, 30.0)] {
+    let scale: f64 = std::env::var("RS_BENCH_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    for (n, bound_ms) in [(1_000usize, 0.1), (10_000, 0.8), (100_000, 18.0)] {
+        let bound_ms = bound_ms * scale;
         let mut a = NodeArena::new();
         let root = a.create(NodeKind::element("div").with_classes(&["counter"]), None);
         let mut dynamic = root;
@@ -428,7 +434,7 @@ fn scaling_wallclock_1k_10k_100k() {
         assert!(w.is_empty(), "{w:?}");
         let mut pipe = Pipeline::new(a, rules);
         let sig = rs_reactive::Signal::new("hello".to_string());
-        let _hole = pipe.bind_text(dynamic, sig.clone());
+        let _hole = pipe.bind_text(dynamic, sig);
         let (outcome, _) = pipe.frame((280.0, 4_000_000.0));
         assert_eq!(outcome, FrameOutcome::Drew, "n={n} initial frame");
         let shape0 = pipe.engine().shaping_runs();

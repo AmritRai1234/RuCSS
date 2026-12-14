@@ -15,6 +15,7 @@ use rs::prelude::*;
 use rs::render::{DrawCmd, RoundedRect};
 
 component! {
+    Counter
     state count = 0;
     view {
         box.card {
